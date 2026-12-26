@@ -559,7 +559,7 @@ const MARQUEE_MIN_DURATION = 5; // floor so short titles don't flicker
 
 const TitleMarquee = ({ title }: { title: string }) => {
 	const textRef = useRef<HTMLSpanElement>(null);
-	const containerRef = useRef<HTMLDivElement>(null);
+	const containerRef = useRef<HTMLSpanElement>(null);
 	const [isOverflowing, setIsOverflowing] = useState(false);
 	const [scrollDistance, setScrollDistance] = useState(0);
 	const [scrollDuration, setScrollDuration] = useState(8);
@@ -585,7 +585,7 @@ const TitleMarquee = ({ title }: { title: string }) => {
 	}, [title]);
 
 	return (
-		<div
+		<span
 			ref={containerRef}
 			className="premium-title-wrap"
 			style={{ width: "100%", overflow: "hidden" }}
@@ -602,7 +602,7 @@ const TitleMarquee = ({ title }: { title: string }) => {
 			>
 				{title}
 			</span>
-		</div>
+		</span>
 	);
 };
 
@@ -4123,7 +4123,6 @@ function App() {
 															<button
 																type="button"
 																className="track-info-middle media-source-btn"
-																aria-label={t("notch.music.openSourceApp")}
 																title={t("notch.music.openSourceApp")}
 																onClick={(e) => {
 																	e.stopPropagation();
@@ -4132,6 +4131,9 @@ function App() {
 															>
 																<TitleMarquee title={mediaInfo.title} />
 																<span className="premium-artist">{mediaInfo.artist}</span>
+																<span className="sr-only">
+																	{t("notch.music.openSourceApp")}
+																</span>
 															</button>
 															<div className="header-visualizer-wrap">
 																<div className="header-visualizer">

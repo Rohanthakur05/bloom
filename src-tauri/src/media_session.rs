@@ -57,8 +57,9 @@ pub fn session_keys(aumids: &[String]) -> Vec<String> {
 ///    playing one is chosen: Windows' current session, then the one that
 ///    started most recently, then the lowest key.
 /// 4. With nothing playing, the paused selection is kept while it still exists.
-/// 5. With no selection, or one that vanished, Windows' current session is
-///    chosen, then the lowest-keyed playing session, then the lowest key.
+/// 5. With no selection, or one that vanished, a playing session is chosen
+///    (Windows' current session first, then the lowest key), then Windows'
+///    current session, then the lowest key.
 #[derive(Debug, Default)]
 pub struct SessionSelector {
     selected: Option<String>,
@@ -114,12 +115,12 @@ impl SessionSelector {
         } else {
             candidates
                 .iter()
-                .filter(|c| c.system_current)
-                .min_by_key(|c| c.key.clone())
+                .filter(|c| c.playing)
+                .min_by_key(|c| (!c.system_current, c.key.clone()))
                 .or_else(|| {
                     candidates
                         .iter()
-                        .filter(|c| c.playing)
+                        .filter(|c| c.system_current)
                         .min_by_key(|c| c.key.clone())
                 })
                 .or_else(|| candidates.iter().min_by_key(|c| c.key.clone()))
@@ -136,16 +137,17 @@ pub fn aumid_matches(a: &str, b: &str) -> bool {
     !a.is_empty() && a.eq_ignore_ascii_case(b)
 }
 
-/// Executable name (no extension, lowercase) an unpackaged app's AUMID stands
-/// for: `Spotify.exe` and `Chrome` give `spotify` and `chrome`. Packaged apps
-/// (`Family!App`) have no such name and are matched by AUMID instead.
-pub fn process_stem_for_aumid(aumid: &str) -> Option<String> {
-    let aumid = aumid.trim();
-    if aumid.is_empty() || aumid.contains('!') {
-        return None;
-    }
-    let stem = aumid.split('.').next().unwrap_or(aumid).to_lowercase();
-    Some(stem).filter(|s| !s.is_empty())
+/// Whether artwork cached from the last emitted media belongs to this session
+/// and track. Two apps playing the same title and artist must not share art.
+pub fn artwork_cache_matches(
+    last_key: Option<&str>,
+    last_title: &str,
+    last_artist: &str,
+    key: &str,
+    title: &str,
+    artist: &str,
+) -> bool {
+    last_key == Some(key) && last_title == title && last_artist == artist
 }
 
 /// A path as Windows compares it: no quotes or `\\?\\` prefix, backslashes,
@@ -167,9 +169,10 @@ fn exe_stem(path: &str) -> Option<String> {
     Some(stem).filter(|s| !s.is_empty())
 }
 
-/// Whether a notification icon belongs to the app behind a media session.
+/// Whether an executable belongs to the app behind a media session. Used for
+/// both window lookup and notification-icon lookup.
 ///
-/// `exe_path` is the icon owner's executable; `process_aumid` its package
+/// `exe_path` is the process's executable; `process_aumid` its package
 /// AppUserModelID, which only packaged processes have.
 ///
 /// - A packaged session (`Family!App`) matches only by that AUMID, never by an
@@ -177,7 +180,11 @@ fn exe_stem(path: &str) -> Option<String> {
 /// - A session identified by a full path matches that exact executable.
 /// - A bare name (`Spotify.exe`, `Chrome`) matches an executable with exactly
 ///   that name, so `spotify` never matches `SpotifyHelper.exe`.
-pub fn tray_icon_matches(session_aumid: &str, exe_path: &str, process_aumid: Option<&str>) -> bool {
+pub fn source_matches_executable(
+    session_aumid: &str,
+    exe_path: &str,
+    process_aumid: Option<&str>,
+) -> bool {
     let id = session_aumid.trim();
     if id.is_empty() {
         return false;
@@ -602,30 +609,63 @@ mod tests {
     }
 
     #[test]
-    fn a_vanished_selection_falls_back_to_windows_current_then_a_playing_session() {
-        // Windows' current session first.
+    fn a_vanished_selection_falls_back_to_a_playing_session_then_windows_current() {
+        // A playing session beats a paused Windows current session.
+        let mut sel = SessionSelector::default();
+        is(
+            poll(
+                &mut sel,
+                &[cur("Spotify.exe", true), s("Chrome", true), s("VLC", false)],
+            ),
+            "Spotify.exe",
+        );
+        is(
+            poll(&mut sel, &[cur("VLC", false), s("Chrome", true)]),
+            "Chrome",
+        );
+        // Among playing sessions, Windows' current session wins.
+        let mut sel = SessionSelector::default();
+        poll(&mut sel, &[s("Spotify.exe", true), s("VLC", false)]);
+        is(
+            poll(
+                &mut sel,
+                &[s("Spotify.exe", true), s("Chrome", true), s("VLC", true)],
+            ),
+            "Chrome",
+        );
+        is(
+            poll(&mut sel, &[s("Spotify.exe", true), cur("VLC", true)]),
+            "VLC",
+        );
+        // With nothing playing, Windows' current session wins.
         let mut sel = SessionSelector::default();
         poll(&mut sel, &[s("Spotify.exe", true), s("VLC", false)]);
         is(
             poll(&mut sel, &[cur("VLC", false), s("Chrome", false)]),
             "VLC",
         );
-        // Otherwise a playing session, by key.
-        let mut sel = SessionSelector::default();
-        poll(&mut sel, &[s("Spotify.exe", true)]);
-        poll(
-            &mut sel,
-            &[s("Spotify.exe", true), s("Chrome", true), s("VLC", true)],
-        );
-        is(
-            poll(&mut sel, &[s("VLC", true), s("Chrome", true)]),
-            "Chrome",
-        );
         // Otherwise any session, by key.
         let mut sel = SessionSelector::default();
         poll(&mut sel, &[s("Spotify.exe", true)]);
         is(
             poll(&mut sel, &[s("VLC", false), s("Chrome", false)]),
+            "Chrome",
+        );
+    }
+
+    #[test]
+    fn a_vanished_selection_prefers_a_playing_session_over_a_paused_current() {
+        let mut sel = SessionSelector::default();
+        is(
+            poll(
+                &mut sel,
+                &[cur("Spotify.exe", true), s("Chrome", true), s("VLC", false)],
+            ),
+            "Spotify.exe",
+        );
+        // Spotify vanishes; Chrome is still playing while Windows calls paused VLC current.
+        is(
+            poll(&mut sel, &[cur("VLC", false), s("Chrome", true)]),
             "Chrome",
         );
     }
@@ -668,23 +708,23 @@ mod tests {
     #[test]
     fn tray_icons_match_unpackaged_apps_by_exact_executable_name() {
         let exe = r"C:\Users\me\AppData\Roaming\Spotify\Spotify.exe";
-        assert!(tray_icon_matches("Spotify.exe", exe, None));
-        assert!(tray_icon_matches(" spotify.EXE ", exe, None));
-        assert!(tray_icon_matches("Spotify", exe, None));
-        assert!(tray_icon_matches(
+        assert!(source_matches_executable("Spotify.exe", exe, None));
+        assert!(source_matches_executable(" spotify.EXE ", exe, None));
+        assert!(source_matches_executable("Spotify", exe, None));
+        assert!(source_matches_executable(
             "MSEdge",
             r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
             None
         ));
         // No partial or prefix matches.
-        assert!(!tray_icon_matches(
+        assert!(!source_matches_executable(
             "Spotify.exe",
             r"C:\x\SpotifyHelper.exe",
             None
         ));
-        assert!(!tray_icon_matches("Spot", exe, None));
+        assert!(!source_matches_executable("Spot", exe, None));
         // A dotted id is not cut at its first dot.
-        assert!(!tray_icon_matches(
+        assert!(!source_matches_executable(
             "Microsoft.Teams",
             r"C:\x\Microsoft.exe",
             None
@@ -694,33 +734,37 @@ mod tests {
     #[test]
     fn tray_icons_match_a_full_path_session_exactly() {
         let id = r"C:\Program Files\VideoLAN\VLC\vlc.exe";
-        assert!(tray_icon_matches(
+        assert!(source_matches_executable(
             id,
             r"c:/program files/videolan/vlc/VLC.EXE",
             None
         ));
-        assert!(tray_icon_matches(
+        assert!(source_matches_executable(
             id,
             r"\\?\C:\Program Files\VideoLAN\VLC\vlc.exe",
             None
         ));
-        assert!(tray_icon_matches(&format!("\"{id}\""), id, None));
-        assert!(!tray_icon_matches(id, r"D:\Portable\VLC\vlc.exe", None));
+        assert!(source_matches_executable(&format!("\"{id}\""), id, None));
+        assert!(!source_matches_executable(
+            id,
+            r"D:\Portable\VLC\vlc.exe",
+            None
+        ));
     }
 
     #[test]
     fn packaged_apps_match_only_by_their_process_aumid() {
         let id = "SpotifyAB.SpotifyMusic_zpdnekdrzrea0!Spotify";
         let exe = r"C:\Program Files\WindowsApps\SpotifyAB.SpotifyMusic_1.0_x64__zpdnekdrzrea0\Spotify.exe";
-        assert!(tray_icon_matches(id, exe, Some(id)));
-        assert!(tray_icon_matches(
+        assert!(source_matches_executable(id, exe, Some(id)));
+        assert!(source_matches_executable(
             id,
             exe,
             Some("spotifyab.spotifymusic_zpdnekdrzrea0!SPOTIFY")
         ));
         // Without the owner's AUMID there is no guessing from the executable.
-        assert!(!tray_icon_matches(id, exe, None));
-        assert!(!tray_icon_matches(
+        assert!(!source_matches_executable(id, exe, None));
+        assert!(!source_matches_executable(
             id,
             exe,
             Some("SpotifyAB.SpotifyMusic_zpdnekdrzrea0!Other")
@@ -729,14 +773,18 @@ mod tests {
 
     #[test]
     fn unrelated_tray_icons_never_match() {
-        assert!(!tray_icon_matches("Spotify.exe", r"C:\x\Discord.exe", None));
-        assert!(!tray_icon_matches(
+        assert!(!source_matches_executable(
+            "Spotify.exe",
+            r"C:\x\Discord.exe",
+            None
+        ));
+        assert!(!source_matches_executable(
             "Spotify.exe",
             r"C:\x\Discord.exe",
             Some("Discord")
         ));
-        assert!(!tray_icon_matches("", r"C:\x\Spotify.exe", None));
-        assert!(!tray_icon_matches("Spotify.exe", "", None));
+        assert!(!source_matches_executable("", r"C:\x\Spotify.exe", None));
+        assert!(!source_matches_executable("Spotify.exe", "", None));
     }
 
     #[test]
@@ -894,22 +942,38 @@ mod tests {
     }
 
     #[test]
-    fn process_stem_from_aumid() {
-        assert_eq!(
-            process_stem_for_aumid("Spotify.exe").as_deref(),
-            Some("spotify")
-        );
-        assert_eq!(
-            process_stem_for_aumid(" Chrome ").as_deref(),
-            Some("chrome")
-        );
-        assert_eq!(process_stem_for_aumid("MSEdge").as_deref(), Some("msedge"));
-        // Packaged apps are matched by AUMID, never by a made-up exe name.
-        assert_eq!(
-            process_stem_for_aumid("AppleInc.AppleMusicWin_nzyj5cx40ttqa!App"),
-            None
-        );
-        assert_eq!(process_stem_for_aumid(""), None);
-        assert_eq!(process_stem_for_aumid(".exe"), None);
+    fn artwork_cache_is_scoped_to_the_same_session_and_track() {
+        assert!(artwork_cache_matches(
+            Some("Spotify.exe"),
+            "Song",
+            "Artist",
+            "Spotify.exe",
+            "Song",
+            "Artist"
+        ));
+        assert!(!artwork_cache_matches(
+            Some("Chrome"),
+            "Song",
+            "Artist",
+            "Spotify.exe",
+            "Song",
+            "Artist"
+        ));
+        assert!(!artwork_cache_matches(
+            Some("Spotify.exe"),
+            "Song",
+            "Artist",
+            "Spotify.exe",
+            "Other",
+            "Artist"
+        ));
+        assert!(!artwork_cache_matches(
+            None,
+            "Song",
+            "Artist",
+            "Spotify.exe",
+            "Song",
+            "Artist"
+        ));
     }
 }

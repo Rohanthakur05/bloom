@@ -992,6 +992,7 @@ pub fn setup_system_worker(app_handle: AppHandle) -> Sender<SystemCommand> {
             let mut selector = crate::media_session::SessionSelector::default();
             let mut selected_key: Option<String> = None;
             let mut last_emitted_source: Option<String> = None;
+            let mut last_emitted_key: Option<String> = None;
             let mut last_volume: f32 = -1.0;
             let mut last_muted: bool = false;
 
@@ -1158,34 +1159,43 @@ pub fn setup_system_worker(app_handle: AppHandle) -> Sender<SystemCommand> {
                                     .ok()
                                     .and_then(|p| p.PlaybackStatus().ok())
                                     == Some(GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing);
-                                let Ok(props) = session
+                                // A session with no title yet (loading, an ad, a metadata
+                                // gap) still takes part in selection so a brief gap does
+                                // not drop the selection or look like a new start.
+                                let media = session
                                     .TryGetMediaPropertiesAsync()
                                     .and_then(|op| op.join())
-                                else {
-                                    continue;
-                                };
-                                let title = props.Title().unwrap_or_default().to_string();
-                                if title.is_empty() {
-                                    continue;
-                                }
+                                    .ok()
+                                    .and_then(|props| {
+                                        let title = props.Title().unwrap_or_default().to_string();
+                                        (!title.is_empty()).then_some((props, title))
+                                    });
                                 let candidate = crate::media_session::SessionCandidate {
                                     key,
                                     playing,
                                     system_current: system_aumid.as_deref() == Some(aumid.as_str()),
                                 };
-                                entries.push((candidate, aumid, session, props, title));
+                                entries.push((candidate, aumid, session, media));
                             }
                             let candidates: Vec<_> = entries.iter().map(|e| e.0.clone()).collect();
                             selected_key = selector.update(&candidates);
                             let chosen = selected_key
                                 .as_deref()
                                 .and_then(|k| entries.iter().find(|e| e.0.key == k));
-                            if let Some((candidate, aumid, session, props, title)) = chosen {
+                            if let Some((candidate, aumid, session, Some((props, title)))) = chosen
+                            {
                                 let artist = props.Artist().unwrap_or_default().to_string();
                                 let cached_art = last_emitted_info.as_ref().and_then(
                                     |(last_title, last_artist, _, _, last_art, _, _)| {
-                                        (last_title == title && last_artist == &artist)
-                                            .then(|| last_art.clone())
+                                        crate::media_session::artwork_cache_matches(
+                                            last_emitted_key.as_deref(),
+                                            last_title,
+                                            last_artist,
+                                            &candidate.key,
+                                            title,
+                                            &artist,
+                                        )
+                                        .then(|| last_art.clone())
                                     },
                                 );
                                 selected_info = Some(crate::media_session::read_media_info(
@@ -1216,7 +1226,7 @@ pub fn setup_system_worker(app_handle: AppHandle) -> Sender<SystemCommand> {
                     });
                     let art_str = current.artwork.as_ref().and_then(|a| a.first()).cloned();
                     if last_emitted_info.as_ref().is_none_or(|(t, a, p, h, art, pos, _dur)| {
-                        t != &current.title || a != &current.artist || p != &current.is_playing || h != &current.has_media || art != &art_str || last_emitted_source != selected_aumid ||
+                        t != &current.title || a != &current.artist || p != &current.is_playing || h != &current.has_media || art != &art_str || last_emitted_source != selected_aumid || last_emitted_key != selected_key ||
                         // For position: emit if >1s difference (avoid spamming on every poll)
                         (*pos - current.position_ms).abs() > 1000
                     }) {
@@ -1224,6 +1234,7 @@ pub fn setup_system_worker(app_handle: AppHandle) -> Sender<SystemCommand> {
                         ANY_MEDIA_PLAYING.store(current.is_playing, Ordering::Relaxed);
                         last_emitted_info = Some((current.title, current.artist, current.is_playing, current.has_media, art_str, current.position_ms, current.duration_ms));
                         last_emitted_source = selected_aumid;
+                        last_emitted_key = selected_key.clone();
                     }
                 }
                 std::thread::sleep(std::time::Duration::from_millis(64));

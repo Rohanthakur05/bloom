@@ -52,7 +52,7 @@ const MARQUEE_MIN_DURATION = 5;
 
 function TitleMarquee({ title }: { title: string }) {
 	const textRef = useRef<HTMLSpanElement>(null);
-	const containerRef = useRef<HTMLDivElement>(null);
+	const containerRef = useRef<HTMLSpanElement>(null);
 	const [isOverflowing, setIsOverflowing] = useState(false);
 	const [scrollDistance, setScrollDistance] = useState(0);
 	const [scrollDuration, setScrollDuration] = useState(8);
@@ -78,7 +78,7 @@ function TitleMarquee({ title }: { title: string }) {
 	}, [title]);
 
 	return (
-		<div ref={containerRef} className="cmp-marquee-wrap">
+		<span ref={containerRef} className="cmp-marquee-wrap">
 			<span
 				ref={textRef}
 				className={`cmp-title ${isOverflowing ? "cmp-marquee" : ""}`}
@@ -91,7 +91,7 @@ function TitleMarquee({ title }: { title: string }) {
 			>
 				{title}
 			</span>
-		</div>
+		</span>
 	);
 }
 
@@ -234,7 +234,6 @@ export function CompactMediaPlayer({
 					type="button"
 					className="cmp-track media-source-btn"
 					disabled={!onOpenSource}
-					aria-label={t("notch.music.openSourceApp")}
 					title={t("notch.music.openSourceApp")}
 					onClick={(e) => {
 						e.stopPropagation();
@@ -243,6 +242,7 @@ export function CompactMediaPlayer({
 				>
 					<TitleMarquee title={mediaInfo.title} />
 					<span className="cmp-artist">{mediaInfo.artist}</span>
+					<span className="sr-only">{t("notch.music.openSourceApp")}</span>
 				</button>
 				<div className="cmp-visualizer">
 					<Visualizer isPlaying={isPlaying} bars={5} height={16} />

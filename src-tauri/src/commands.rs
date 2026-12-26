@@ -3083,7 +3083,7 @@ pub async fn open_media_source_app() -> bool {
         // Reading a window's AppUserModelID goes through the shell property
         // store, which needs COM on this pooled thread. The guard balances only
         // the initialization it made itself.
-        let _com = crate::battery::ComGuard::new();
+        let _com = crate::utils::ComGuard::new();
         unsafe { activate_source_window(&aumid) }
     })
     .await
@@ -3125,7 +3125,7 @@ unsafe fn activate_source_window(aumid: &str) -> bool {
 /// A visible, titled, unowned top-level window of the app with this
 /// AppUserModelID. A window whose own or process AUMID matches (packaged and
 /// Store apps, including those hosted by ApplicationFrameHost) wins over a
-/// window of a process whose executable name matches (unpackaged apps like
+/// window of a process whose executable matches (unpackaged apps like
 /// `Spotify.exe`). Hidden windows are never returned.
 unsafe fn find_visible_source_window(aumid: &str) -> Option<HWND> {
     use windows::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
@@ -3135,9 +3135,8 @@ unsafe fn find_visible_source_window(aumid: &str) -> Option<HWND> {
 
     struct Search {
         aumid: String,
-        stem: Option<String>,
         by_aumid: Option<HWND>,
-        by_stem: Option<HWND>,
+        by_exe: Option<HWND>,
     }
 
     unsafe extern "system" fn visit(hwnd: HWND, lparam: LPARAM) -> windows::core::BOOL {
@@ -3166,15 +3165,10 @@ unsafe fn find_visible_source_window(aumid: &str) -> Option<HWND> {
                 return windows::core::BOOL(0);
             }
         }
-        if search.by_stem.is_none() {
-            if let Some(stem) = &search.stem {
-                let exe = process_image_path(pid).and_then(|path| {
-                    std::path::Path::new(&path)
-                        .file_stem()
-                        .map(|s| s.to_string_lossy().to_lowercase())
-                });
-                if exe.as_ref() == Some(stem) {
-                    search.by_stem = Some(hwnd);
+        if search.by_exe.is_none() {
+            if let Some(exe) = process_image_path(pid) {
+                if crate::media_session::source_matches_executable(&search.aumid, &exe, None) {
+                    search.by_exe = Some(hwnd);
                 }
             }
         }
@@ -3183,30 +3177,39 @@ unsafe fn find_visible_source_window(aumid: &str) -> Option<HWND> {
 
     let mut search = Search {
         aumid: aumid.to_string(),
-        stem: crate::media_session::process_stem_for_aumid(aumid),
         by_aumid: None,
-        by_stem: None,
+        by_exe: None,
     };
     let callback: unsafe extern "system" fn(HWND, LPARAM) -> windows::core::BOOL = visit;
     let _ = EnumWindows(Some(callback), LPARAM(&mut search as *mut Search as isize));
 
-    search.by_aumid.or(search.by_stem)
+    search.by_aumid.or(search.by_exe)
 }
 
-/// Restores a minimised window and brings it to the front.
+/// Restores a minimised window and brings it to the front. Returns whether the
+/// window actually became the foreground window.
 unsafe fn activate_window(hwnd: HWND) -> bool {
     use windows::Win32::UI::WindowsAndMessaging::{
-        BringWindowToTop, IsIconic, SetForegroundWindow, ShowWindow, SW_RESTORE,
+        BringWindowToTop, FlashWindow, GetForegroundWindow, IsIconic, SetForegroundWindow,
+        ShowWindow, SW_RESTORE,
     };
     if IsIconic(hwnd).as_bool() {
+        bring_restore_position_on_screen(hwnd);
         let _ = ShowWindow(hwnd, SW_RESTORE);
     }
-    if SetForegroundWindow(hwnd).as_bool() {
+    if SetForegroundWindow(hwnd).as_bool() && GetForegroundWindow() == hwnd {
         return true;
     }
-    // Windows may refuse foreground activation; raise the window and retry once.
+    // Windows may refuse foreground activation; uncover the window, retry once,
+    // then request attention instead of silently claiming focus.
     let _ = BringWindowToTop(hwnd);
-    SetForegroundWindow(hwnd).as_bool()
+    if GetForegroundWindow() == hwnd
+        || (SetForegroundWindow(hwnd).as_bool() && GetForegroundWindow() == hwnd)
+    {
+        return true;
+    }
+    let _ = FlashWindow(hwnd, true);
+    false
 }
 
 /// The single live notification icon of the app with this AppUserModelID, via
@@ -3232,7 +3235,7 @@ unsafe fn source_tray_icon(aumid: &str) -> Option<String> {
     };
     let apps = crate::tray::enumerate();
     let matching = apps.iter().filter(|app| {
-        crate::media_session::tray_icon_matches(
+        crate::media_session::source_matches_executable(
             aumid,
             &app.path,
             owner_aumid(&app.window_handles).as_deref(),
