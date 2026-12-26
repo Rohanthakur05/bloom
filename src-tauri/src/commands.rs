@@ -3090,15 +3090,47 @@ pub async fn open_media_source_app() -> bool {
     .unwrap_or(false)
 }
 
-/// Finds a top-level window of the app with this AppUserModelID and activates
-/// it. A window whose own or process AUMID matches (packaged and Store apps,
-/// including those hosted by ApplicationFrameHost) wins over a window of a
-/// process whose executable name matches (unpackaged apps like `Spotify.exe`).
+/// Brings the player with this AppUserModelID to the front: its visible
+/// window, or, for a player hidden in the notification area, its own tray
+/// icon so the app restores itself. Nothing is ever launched. The order is in
+/// [`crate::media_session::activate_source`].
 unsafe fn activate_source_window(aumid: &str) -> bool {
+    struct Desktop<'a> {
+        aumid: &'a str,
+    }
+    impl crate::media_session::SourceActivator for Desktop<'_> {
+        type Window = HWND;
+        fn visible_window(&mut self) -> Option<HWND> {
+            unsafe { find_visible_source_window(self.aumid) }
+        }
+        fn activate(&mut self, window: HWND) -> bool {
+            unsafe { activate_window(window) }
+        }
+        fn tray_icon(&mut self) -> Option<String> {
+            unsafe { source_tray_icon(self.aumid) }
+        }
+        fn invoke_tray_icon(&mut self, key: &str) -> bool {
+            crate::tray::interact(key, false).is_ok()
+        }
+        fn wait(&mut self) {
+            std::thread::sleep(crate::media_session::TRAY_RESTORE_POLL_INTERVAL);
+        }
+    }
+    crate::media_session::activate_source(
+        &mut Desktop { aumid },
+        crate::media_session::TRAY_RESTORE_POLLS,
+    )
+}
+
+/// A visible, titled, unowned top-level window of the app with this
+/// AppUserModelID. A window whose own or process AUMID matches (packaged and
+/// Store apps, including those hosted by ApplicationFrameHost) wins over a
+/// window of a process whose executable name matches (unpackaged apps like
+/// `Spotify.exe`). Hidden windows are never returned.
+unsafe fn find_visible_source_window(aumid: &str) -> Option<HWND> {
     use windows::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
     use windows::Win32::UI::WindowsAndMessaging::{
-        BringWindowToTop, GetWindow, GetWindowTextLengthW, GetWindowThreadProcessId, IsIconic,
-        IsWindowVisible, SetForegroundWindow, ShowWindow, GW_OWNER, SW_RESTORE,
+        GetWindow, GetWindowTextLengthW, GetWindowThreadProcessId, IsWindowVisible, GW_OWNER,
     };
 
     struct Search {
@@ -3158,8 +3190,13 @@ unsafe fn activate_source_window(aumid: &str) -> bool {
     let callback: unsafe extern "system" fn(HWND, LPARAM) -> windows::core::BOOL = visit;
     let _ = EnumWindows(Some(callback), LPARAM(&mut search as *mut Search as isize));
 
-    let Some(hwnd) = search.by_aumid.or(search.by_stem) else {
-        return false;
+    search.by_aumid.or(search.by_stem)
+}
+
+/// Restores a minimised window and brings it to the front.
+unsafe fn activate_window(hwnd: HWND) -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        BringWindowToTop, IsIconic, SetForegroundWindow, ShowWindow, SW_RESTORE,
     };
     if IsIconic(hwnd).as_bool() {
         let _ = ShowWindow(hwnd, SW_RESTORE);
@@ -3170,6 +3207,38 @@ unsafe fn activate_source_window(aumid: &str) -> bool {
     // Windows may refuse foreground activation; raise the window and retry once.
     let _ = BringWindowToTop(hwnd);
     SetForegroundWindow(hwnd).as_bool()
+}
+
+/// The single live notification icon of the app with this AppUserModelID, via
+/// the dock's tray discovery (Windows 11; none elsewhere). A packaged app's
+/// icon is matched by its owning process's AUMID, an unpackaged one's by its
+/// executable. Ambiguous matches give none.
+unsafe fn source_tray_icon(aumid: &str) -> Option<String> {
+    use windows::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+    use windows::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId;
+
+    let owner_aumid = |handles: &[isize]| -> Option<String> {
+        handles.iter().find_map(|&handle| {
+            let mut pid = 0u32;
+            GetWindowThreadProcessId(HWND(handle as *mut _), Some(&mut pid));
+            if pid == 0 {
+                return None;
+            }
+            let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+            let id = process_app_user_model_id(process);
+            let _ = windows::Win32::Foundation::CloseHandle(process);
+            id
+        })
+    };
+    let apps = crate::tray::enumerate();
+    let matching = apps.iter().filter(|app| {
+        crate::media_session::tray_icon_matches(
+            aumid,
+            &app.path,
+            owner_aumid(&app.window_handles).as_deref(),
+        )
+    });
+    crate::media_session::choose_tray_icon(matching.map(|app| app.tray_ids.as_slice()))
 }
 
 #[tauri::command]

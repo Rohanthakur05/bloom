@@ -2,9 +2,11 @@
 //!
 //! The Windows transport-controls manager lists sessions in no meaningful
 //! order, exposes no session id and no "playing since" time. All it offers per
-//! session is the source AppUserModelID, so selection is built on that: a
-//! session is keyed by its AUMID (plus an ordinal when one app owns several),
-//! and the choice sticks until the selected session stops playing.
+//! session is the source AppUserModelID and its playback status, so selection
+//! is built on those: a session is keyed by its AUMID (plus an ordinal when one
+//! app owns several), and [`SessionSelector`] follows what Windows' own current
+//! session does: a session that starts playing takes over, and the choice
+//! otherwise stays put.
 
 use std::collections::HashMap;
 
@@ -14,8 +16,8 @@ pub struct SessionCandidate {
     /// Identity from [`session_keys`].
     pub key: String,
     pub playing: bool,
-    /// Windows' own "current session" (`GetCurrentSession`), used only to break
-    /// ties between sessions that are all playing.
+    /// Windows' own "current session" (`GetCurrentSession`), preferred when
+    /// several sessions are candidates at once.
     pub system_current: bool,
 }
 
@@ -40,39 +42,92 @@ pub fn session_keys(aumids: &[String]) -> Vec<String> {
         .collect()
 }
 
-/// Deterministic order that never depends on how Windows ordered the list:
-/// Windows' current session first, then by key.
-fn best<'a>(
-    candidates: impl Iterator<Item = &'a SessionCandidate>,
-) -> Option<&'a SessionCandidate> {
-    candidates.min_by(|a, b| {
-        b.system_current
-            .cmp(&a.system_current)
-            .then_with(|| a.key.cmp(&b.key))
-    })
+/// Chooses the session to display, following Windows' own current session.
+///
+/// Call [`update`](Self::update) once per poll with every session that could be
+/// shown. Order in the list never matters, and "most recently started" is a
+/// poll count, not a clock.
+///
+/// 1. A session that newly started playing since the last poll (or appeared
+///    already playing) takes over. If several did in the same poll, Windows'
+///    current session wins, then the lowest key.
+/// 2. If none did, the selection is kept, so a reshuffled session list or a
+///    second player that keeps playing never causes switching.
+/// 3. If the selected session paused or stopped and others are playing, a
+///    playing one is chosen: Windows' current session, then the one that
+///    started most recently, then the lowest key.
+/// 4. With nothing playing, the paused selection is kept while it still exists.
+/// 5. With no selection, or one that vanished, Windows' current session is
+///    chosen, then the lowest-keyed playing session, then the lowest key.
+#[derive(Debug, Default)]
+pub struct SessionSelector {
+    selected: Option<String>,
+    /// The poll at which each session now playing started playing.
+    playing_since: HashMap<String, u64>,
+    polls: u64,
 }
 
-/// Picks the session to display.
-///
-/// 1. A selected session that is still playing is kept, whatever else starts.
-/// 2. Otherwise a playing session replaces it (deterministically).
-/// 3. With nothing playing, a still-present selected session is kept (paused).
-/// 4. With no usable selection, the best remaining session is chosen, playing
-///    ones first.
-pub fn select_session(previous: Option<&str>, candidates: &[SessionCandidate]) -> Option<String> {
-    let kept = previous.and_then(|key| candidates.iter().find(|c| c.key == key));
-    if let Some(kept) = kept {
-        if kept.playing {
-            return Some(kept.key.clone());
+impl SessionSelector {
+    pub fn update(&mut self, candidates: &[SessionCandidate]) -> Option<String> {
+        self.polls += 1;
+        let mut since = HashMap::new();
+        let mut started: Vec<&SessionCandidate> = Vec::new();
+        for c in candidates.iter().filter(|c| c.playing) {
+            match self.playing_since.get(&c.key) {
+                Some(&at) => {
+                    since.insert(c.key.clone(), at);
+                }
+                None => {
+                    since.insert(c.key.clone(), self.polls);
+                    started.push(c);
+                }
+            }
         }
+        self.playing_since = since;
+
+        let kept = self
+            .selected
+            .as_deref()
+            .and_then(|key| candidates.iter().find(|c| c.key == key));
+        let next = if let Some(c) = started
+            .into_iter()
+            .min_by_key(|c| (!c.system_current, c.key.clone()))
+        {
+            Some(c.key.clone())
+        } else if let Some(kept) = kept {
+            if kept.playing {
+                Some(kept.key.clone())
+            } else {
+                candidates
+                    .iter()
+                    .filter(|c| c.playing)
+                    .min_by_key(|c| {
+                        (
+                            !c.system_current,
+                            std::cmp::Reverse(self.playing_since[&c.key]),
+                            c.key.clone(),
+                        )
+                    })
+                    .map(|c| c.key.clone())
+                    .or_else(|| Some(kept.key.clone()))
+            }
+        } else {
+            candidates
+                .iter()
+                .filter(|c| c.system_current)
+                .min_by_key(|c| c.key.clone())
+                .or_else(|| {
+                    candidates
+                        .iter()
+                        .filter(|c| c.playing)
+                        .min_by_key(|c| c.key.clone())
+                })
+                .or_else(|| candidates.iter().min_by_key(|c| c.key.clone()))
+                .map(|c| c.key.clone())
+        };
+        self.selected = next.clone();
+        next
     }
-    if let Some(playing) = best(candidates.iter().filter(|c| c.playing)) {
-        return Some(playing.key.clone());
-    }
-    if let Some(kept) = kept {
-        return Some(kept.key.clone());
-    }
-    best(candidates.iter()).map(|c| c.key.clone())
 }
 
 /// Whether two AppUserModelIDs name the same app. AUMIDs are case-insensitive.
@@ -91,6 +146,114 @@ pub fn process_stem_for_aumid(aumid: &str) -> Option<String> {
     }
     let stem = aumid.split('.').next().unwrap_or(aumid).to_lowercase();
     Some(stem).filter(|s| !s.is_empty())
+}
+
+/// A path as Windows compares it: no quotes or `\\?\\` prefix, backslashes,
+/// lowercase.
+fn normalize_exe_path(path: &str) -> String {
+    let path = path.trim().trim_matches('"').replace('/', "\\");
+    let path = path.strip_prefix("\\\\?\\").unwrap_or(&path);
+    path.to_lowercase()
+}
+
+/// File name of an executable path without `.exe`, lowercase.
+fn exe_stem(path: &str) -> Option<String> {
+    let name = normalize_exe_path(path)
+        .rsplit('\\')
+        .next()
+        .unwrap_or("")
+        .to_string();
+    let stem = name.strip_suffix(".exe").unwrap_or(&name).to_string();
+    Some(stem).filter(|s| !s.is_empty())
+}
+
+/// Whether a notification icon belongs to the app behind a media session.
+///
+/// `exe_path` is the icon owner's executable; `process_aumid` its package
+/// AppUserModelID, which only packaged processes have.
+///
+/// - A packaged session (`Family!App`) matches only by that AUMID, never by an
+///   executable name guessed from the package.
+/// - A session identified by a full path matches that exact executable.
+/// - A bare name (`Spotify.exe`, `Chrome`) matches an executable with exactly
+///   that name, so `spotify` never matches `SpotifyHelper.exe`.
+pub fn tray_icon_matches(session_aumid: &str, exe_path: &str, process_aumid: Option<&str>) -> bool {
+    let id = session_aumid.trim();
+    if id.is_empty() {
+        return false;
+    }
+    if process_aumid.is_some_and(|owner| aumid_matches(id, owner)) {
+        return true;
+    }
+    if id.contains('!') {
+        return false;
+    }
+    if id.contains('\\') || id.contains('/') {
+        return normalize_exe_path(id) == normalize_exe_path(exe_path);
+    }
+    let want = id.to_lowercase();
+    let want = want.strip_suffix(".exe").unwrap_or(&want);
+    !want.is_empty() && exe_stem(exe_path).as_deref() == Some(want)
+}
+
+/// The icon to invoke, given the icon keys of every tray app that matched:
+/// only when exactly one app matched and it has exactly one icon. Anything
+/// ambiguous is refused rather than risk invoking the wrong icon.
+pub fn choose_tray_icon<'a>(matches: impl IntoIterator<Item = &'a [String]>) -> Option<String> {
+    let mut matches = matches.into_iter();
+    let only = matches.next()?;
+    if matches.next().is_some() {
+        return None;
+    }
+    match only {
+        [key] => Some(key.clone()),
+        _ => None,
+    }
+}
+
+/// How often, and how long, to look for the player's window after invoking its
+/// tray icon: 20 checks 100 ms apart, two seconds in all.
+pub const TRAY_RESTORE_POLLS: u32 = 20;
+pub const TRAY_RESTORE_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(100);
+
+/// The Windows operations [`activate_source`] needs, separated so the order can
+/// be tested without a desktop.
+pub trait SourceActivator {
+    type Window: Copy;
+    /// A visible, titled, unowned window of the player.
+    fn visible_window(&mut self) -> Option<Self::Window>;
+    /// Restores and brings the window to the front; whether that succeeded.
+    fn activate(&mut self, window: Self::Window) -> bool;
+    /// The player's one live notification icon, if it unambiguously has one.
+    fn tray_icon(&mut self) -> Option<String>;
+    /// Invokes the icon's default action, as a click on it would.
+    fn invoke_tray_icon(&mut self, key: &str) -> bool;
+    fn wait(&mut self);
+}
+
+/// Brings the player to the front without ever starting it:
+///
+/// 1. A visible window is activated, and that result is final.
+/// 2. Otherwise, for a player hidden in the notification area, its tray icon is
+///    invoked so the app restores itself, and its window is awaited for up to
+///    `polls` checks. Success means that window appeared and was activated.
+pub fn activate_source<A: SourceActivator>(activator: &mut A, polls: u32) -> bool {
+    if let Some(window) = activator.visible_window() {
+        return activator.activate(window);
+    }
+    let Some(key) = activator.tray_icon() else {
+        return false;
+    };
+    if !activator.invoke_tray_icon(&key) {
+        return false;
+    }
+    for _ in 0..polls {
+        activator.wait();
+        if let Some(window) = activator.visible_window() {
+            return activator.activate(window);
+        }
+    }
+    false
 }
 
 #[cfg(windows)]
@@ -244,83 +407,240 @@ mod tests {
         }
     }
 
-    fn pick(prev: Option<&str>, c: &[SessionCandidate]) -> Option<String> {
-        select_session(prev, c)
+    /// A candidate that Windows reports as its current session.
+    fn cur(key: &str, playing: bool) -> SessionCandidate {
+        SessionCandidate {
+            system_current: true,
+            ..s(key, playing)
+        }
+    }
+
+    fn poll(sel: &mut SessionSelector, c: &[SessionCandidate]) -> Option<String> {
+        sel.update(c)
+    }
+
+    fn is(got: Option<String>, want: &str) {
+        assert_eq!(got.as_deref(), Some(want));
     }
 
     #[test]
-    fn playing_selection_survives_another_player_starting() {
-        let c = [s("Spotify.exe", true), s("Chrome", true)];
-        assert_eq!(
-            pick(Some("Spotify.exe"), &c).as_deref(),
-            Some("Spotify.exe")
+    fn a_single_playing_session_is_selected_and_kept() {
+        let mut sel = SessionSelector::default();
+        let c = [s("Spotify.exe", true)];
+        is(poll(&mut sel, &c), "Spotify.exe");
+        is(poll(&mut sel, &c), "Spotify.exe");
+    }
+
+    #[test]
+    fn a_session_that_starts_playing_takes_over() {
+        let mut sel = SessionSelector::default();
+        is(
+            poll(&mut sel, &[s("Spotify.exe", true), s("Chrome", false)]),
+            "Spotify.exe",
         );
-        // Even if Windows now calls the newcomer its current session.
-        let mut c = c;
-        c[1].system_current = true;
-        assert_eq!(
-            pick(Some("Spotify.exe"), &c).as_deref(),
-            Some("Spotify.exe")
+        let both = [s("Spotify.exe", true), s("Chrome", true)];
+        is(poll(&mut sel, &both), "Chrome");
+        // Still playing at the next polls: that is not a new start.
+        is(poll(&mut sel, &both), "Chrome");
+        is(poll(&mut sel, &both), "Chrome");
+    }
+
+    #[test]
+    fn pausing_the_new_session_returns_to_the_one_still_playing() {
+        let mut sel = SessionSelector::default();
+        poll(&mut sel, &[s("Spotify.exe", true), s("Chrome", false)]);
+        poll(&mut sel, &[s("Spotify.exe", true), s("Chrome", true)]);
+        is(
+            poll(&mut sel, &[s("Spotify.exe", true), s("Chrome", false)]),
+            "Spotify.exe",
+        );
+        // And Spotify keeps it from then on.
+        is(
+            poll(&mut sel, &[s("Spotify.exe", true), s("Chrome", false)]),
+            "Spotify.exe",
         );
     }
 
     #[test]
-    fn paused_selection_yields_to_a_playing_session() {
-        let c = [s("Spotify.exe", false), s("Chrome", true)];
-        assert_eq!(pick(Some("Spotify.exe"), &c).as_deref(), Some("Chrome"));
-    }
-
-    #[test]
-    fn paused_selection_is_kept_when_nothing_else_plays() {
-        let c = [s("Chrome", false), s("Spotify.exe", false)];
-        assert_eq!(
-            pick(Some("Spotify.exe"), &c).as_deref(),
-            Some("Spotify.exe")
+    fn nothing_new_never_switches_whatever_the_list_order() {
+        let mut sel = SessionSelector::default();
+        poll(&mut sel, &[s("Spotify.exe", true), s("Chrome", false)]);
+        is(
+            poll(&mut sel, &[s("Spotify.exe", true), s("Chrome", true)]),
+            "Chrome",
         );
+        let orders = [
+            [s("Spotify.exe", true), s("Chrome", true)],
+            [s("Chrome", true), s("Spotify.exe", true)],
+        ];
+        for n in 0..10 {
+            is(poll(&mut sel, &orders[n % 2]), "Chrome");
+        }
     }
 
     #[test]
-    fn vanished_selection_is_replaced_by_a_playing_session() {
-        let c = [s("Chrome", false), s("VLC", true)];
-        assert_eq!(pick(Some("Spotify.exe"), &c).as_deref(), Some("VLC"));
-        // With nothing playing the best remaining session is still chosen.
-        let c = [s("Chrome", false)];
-        assert_eq!(pick(Some("Spotify.exe"), &c).as_deref(), Some("Chrome"));
-    }
-
-    #[test]
-    fn initial_choice_is_deterministic_whatever_the_order() {
-        let a = [s("VLC", true), s("Chrome", true), s("Spotify.exe", true)];
-        let b = [s("Spotify.exe", true), s("VLC", true), s("Chrome", true)];
-        assert_eq!(pick(None, &a), pick(None, &b));
-        assert_eq!(pick(None, &a).as_deref(), Some("Chrome"));
-        // Windows' current session wins the tie between playing sessions.
-        let mut c = a.clone();
-        c[2].system_current = true;
-        assert_eq!(pick(None, &c).as_deref(), Some("Spotify.exe"));
-        // A playing session beats a paused system-current one.
-        let mut c = [s("Chrome", false), s("VLC", true)];
-        c[0].system_current = true;
-        assert_eq!(pick(None, &c).as_deref(), Some("VLC"));
-    }
-
-    #[test]
-    fn newcomers_do_not_cause_switching() {
-        let mut selected = pick(None, &[s("Spotify.exe", true)]);
+    fn paused_newcomers_never_take_over() {
+        let mut sel = SessionSelector::default();
         let mut c = vec![s("Spotify.exe", true)];
+        is(poll(&mut sel, &c), "Spotify.exe");
         for n in 0..5 {
-            c.push(s(&format!("App{n}"), n % 2 == 0));
-            selected = pick(selected.as_deref(), &c);
-            assert_eq!(selected.as_deref(), Some("Spotify.exe"));
+            c.insert(0, s(&format!("App{n}"), false));
+            is(poll(&mut sel, &c), "Spotify.exe");
         }
-        // A paused selection is likewise not displaced by paused newcomers.
-        let mut c = vec![s("Spotify.exe", false)];
-        let mut selected = pick(None, &c);
-        for n in 0..5 {
-            c.insert(0, s(&format!("A{n}"), false));
-            selected = pick(selected.as_deref(), &c);
-            assert_eq!(selected.as_deref(), Some("Spotify.exe"));
-        }
+    }
+
+    #[test]
+    fn sessions_starting_together_prefer_windows_current_then_the_lowest_key() {
+        // Several at the very first poll.
+        let mut sel = SessionSelector::default();
+        is(
+            poll(
+                &mut sel,
+                &[s("VLC", true), cur("Spotify.exe", true), s("Chrome", true)],
+            ),
+            "Spotify.exe",
+        );
+        // Several in one poll while another is selected.
+        let mut sel = SessionSelector::default();
+        poll(&mut sel, &[s("Spotify.exe", true)]);
+        is(
+            poll(
+                &mut sel,
+                &[s("Spotify.exe", true), s("Chrome", true), cur("VLC", true)],
+            ),
+            "VLC",
+        );
+        // Without Windows' choice, the lowest key, the same in any order.
+        let mut a = SessionSelector::default();
+        let mut b = SessionSelector::default();
+        let one = [s("VLC", true), s("Chrome", true), s("Spotify.exe", true)];
+        let two = [s("Spotify.exe", true), s("VLC", true), s("Chrome", true)];
+        is(poll(&mut a, &one), "Chrome");
+        is(poll(&mut b, &two), "Chrome");
+    }
+
+    #[test]
+    fn a_pausing_selection_yields_to_windows_current_then_the_latest_start() {
+        let setup = || {
+            let mut sel = SessionSelector::default();
+            poll(
+                &mut sel,
+                &[s("Spotify.exe", true), s("Chrome", false), s("VLC", false)],
+            );
+            poll(
+                &mut sel,
+                &[s("Spotify.exe", true), s("Chrome", true), s("VLC", false)],
+            );
+            is(
+                poll(
+                    &mut sel,
+                    &[s("Spotify.exe", true), s("Chrome", true), s("VLC", true)],
+                ),
+                "VLC",
+            );
+            sel
+        };
+        // VLC pauses: of the two still playing, Chrome started more recently.
+        let mut sel = setup();
+        is(
+            poll(
+                &mut sel,
+                &[s("Spotify.exe", true), s("Chrome", true), s("VLC", false)],
+            ),
+            "Chrome",
+        );
+        // Windows' current session outranks recency.
+        let mut sel = setup();
+        is(
+            poll(
+                &mut sel,
+                &[cur("Spotify.exe", true), s("Chrome", true), s("VLC", false)],
+            ),
+            "Spotify.exe",
+        );
+    }
+
+    #[test]
+    fn with_everything_paused_the_paused_selection_stays() {
+        let mut sel = SessionSelector::default();
+        poll(&mut sel, &[s("Spotify.exe", true), s("Chrome", false)]);
+        is(
+            poll(&mut sel, &[s("Spotify.exe", false), s("Chrome", false)]),
+            "Spotify.exe",
+        );
+        // Neither reordering nor new paused sessions move it.
+        is(
+            poll(
+                &mut sel,
+                &[s("VLC", false), s("Chrome", false), s("Spotify.exe", false)],
+            ),
+            "Spotify.exe",
+        );
+        // Even when Windows calls another session current.
+        is(
+            poll(&mut sel, &[cur("Chrome", false), s("Spotify.exe", false)]),
+            "Spotify.exe",
+        );
+    }
+
+    #[test]
+    fn a_resuming_session_takes_over() {
+        let mut sel = SessionSelector::default();
+        poll(&mut sel, &[s("Spotify.exe", true), s("Chrome", false)]);
+        is(
+            poll(&mut sel, &[s("Spotify.exe", false), s("Chrome", false)]),
+            "Spotify.exe",
+        );
+        is(
+            poll(&mut sel, &[s("Spotify.exe", false), s("Chrome", true)]),
+            "Chrome",
+        );
+        // Spotify resumes while Chrome still plays: the resumed one takes over.
+        let both = [s("Spotify.exe", true), s("Chrome", true)];
+        is(poll(&mut sel, &both), "Spotify.exe");
+        is(poll(&mut sel, &both), "Spotify.exe");
+    }
+
+    #[test]
+    fn a_vanished_selection_falls_back_to_windows_current_then_a_playing_session() {
+        // Windows' current session first.
+        let mut sel = SessionSelector::default();
+        poll(&mut sel, &[s("Spotify.exe", true), s("VLC", false)]);
+        is(
+            poll(&mut sel, &[cur("VLC", false), s("Chrome", false)]),
+            "VLC",
+        );
+        // Otherwise a playing session, by key.
+        let mut sel = SessionSelector::default();
+        poll(&mut sel, &[s("Spotify.exe", true)]);
+        poll(
+            &mut sel,
+            &[s("Spotify.exe", true), s("Chrome", true), s("VLC", true)],
+        );
+        is(
+            poll(&mut sel, &[s("VLC", true), s("Chrome", true)]),
+            "Chrome",
+        );
+        // Otherwise any session, by key.
+        let mut sel = SessionSelector::default();
+        poll(&mut sel, &[s("Spotify.exe", true)]);
+        is(
+            poll(&mut sel, &[s("VLC", false), s("Chrome", false)]),
+            "Chrome",
+        );
+    }
+
+    #[test]
+    fn no_sessions_is_an_empty_state_that_recovers() {
+        let mut sel = SessionSelector::default();
+        assert_eq!(poll(&mut sel, &[]), None);
+        is(poll(&mut sel, &[s("Spotify.exe", true)]), "Spotify.exe");
+        assert_eq!(poll(&mut sel, &[]), None);
+        // A session that comes back playing is a fresh start.
+        is(
+            poll(&mut sel, &[s("Spotify.exe", true), s("Chrome", true)]),
+            "Chrome",
+        );
     }
 
     #[test]
@@ -328,22 +648,239 @@ mod tests {
         let ids = ["Spotify.exe", "Chrome", "Spotify.exe"].map(String::from);
         let keys = session_keys(&ids);
         assert_eq!(keys, ["Spotify.exe", "Chrome", "Spotify.exe#1"]);
-        let c = [s(&keys[0], false), s(&keys[1], false), s(&keys[2], true)];
-        // The second Spotify session plays; once selected it is not swapped
-        // for the first one, nor for the other app, when the first starts too.
-        let selected = pick(Some(&keys[0]), &c);
-        assert_eq!(selected.as_deref(), Some("Spotify.exe#1"));
+        let mut sel = SessionSelector::default();
+        is(
+            poll(
+                &mut sel,
+                &[s(&keys[0], true), s(&keys[1], false), s(&keys[2], false)],
+            ),
+            "Spotify.exe",
+        );
+        // The app's second session starts: that one, not the first, is shown.
         let c = [s(&keys[0], true), s(&keys[1], false), s(&keys[2], true)];
+        is(poll(&mut sel, &c), "Spotify.exe#1");
+        is(poll(&mut sel, &c), "Spotify.exe#1");
+        // It pauses and the first session, still playing, is shown again.
+        let c = [s(&keys[0], true), s(&keys[1], false), s(&keys[2], false)];
+        is(poll(&mut sel, &c), "Spotify.exe");
+    }
+
+    #[test]
+    fn tray_icons_match_unpackaged_apps_by_exact_executable_name() {
+        let exe = r"C:\Users\me\AppData\Roaming\Spotify\Spotify.exe";
+        assert!(tray_icon_matches("Spotify.exe", exe, None));
+        assert!(tray_icon_matches(" spotify.EXE ", exe, None));
+        assert!(tray_icon_matches("Spotify", exe, None));
+        assert!(tray_icon_matches(
+            "MSEdge",
+            r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
+            None
+        ));
+        // No partial or prefix matches.
+        assert!(!tray_icon_matches(
+            "Spotify.exe",
+            r"C:\x\SpotifyHelper.exe",
+            None
+        ));
+        assert!(!tray_icon_matches("Spot", exe, None));
+        // A dotted id is not cut at its first dot.
+        assert!(!tray_icon_matches(
+            "Microsoft.Teams",
+            r"C:\x\Microsoft.exe",
+            None
+        ));
+    }
+
+    #[test]
+    fn tray_icons_match_a_full_path_session_exactly() {
+        let id = r"C:\Program Files\VideoLAN\VLC\vlc.exe";
+        assert!(tray_icon_matches(
+            id,
+            r"c:/program files/videolan/vlc/VLC.EXE",
+            None
+        ));
+        assert!(tray_icon_matches(
+            id,
+            r"\\?\C:\Program Files\VideoLAN\VLC\vlc.exe",
+            None
+        ));
+        assert!(tray_icon_matches(&format!("\"{id}\""), id, None));
+        assert!(!tray_icon_matches(id, r"D:\Portable\VLC\vlc.exe", None));
+    }
+
+    #[test]
+    fn packaged_apps_match_only_by_their_process_aumid() {
+        let id = "SpotifyAB.SpotifyMusic_zpdnekdrzrea0!Spotify";
+        let exe = r"C:\Program Files\WindowsApps\SpotifyAB.SpotifyMusic_1.0_x64__zpdnekdrzrea0\Spotify.exe";
+        assert!(tray_icon_matches(id, exe, Some(id)));
+        assert!(tray_icon_matches(
+            id,
+            exe,
+            Some("spotifyab.spotifymusic_zpdnekdrzrea0!SPOTIFY")
+        ));
+        // Without the owner's AUMID there is no guessing from the executable.
+        assert!(!tray_icon_matches(id, exe, None));
+        assert!(!tray_icon_matches(
+            id,
+            exe,
+            Some("SpotifyAB.SpotifyMusic_zpdnekdrzrea0!Other")
+        ));
+    }
+
+    #[test]
+    fn unrelated_tray_icons_never_match() {
+        assert!(!tray_icon_matches("Spotify.exe", r"C:\x\Discord.exe", None));
+        assert!(!tray_icon_matches(
+            "Spotify.exe",
+            r"C:\x\Discord.exe",
+            Some("Discord")
+        ));
+        assert!(!tray_icon_matches("", r"C:\x\Spotify.exe", None));
+        assert!(!tray_icon_matches("Spotify.exe", "", None));
+    }
+
+    #[test]
+    fn only_one_unambiguous_tray_icon_is_chosen() {
+        let one = vec!["key-a".to_string()];
+        let two = vec!["key-a".to_string(), "key-b".to_string()];
+        let none: Vec<String> = vec![];
+        assert_eq!(choose_tray_icon([one.as_slice()]).as_deref(), Some("key-a"));
+        assert_eq!(choose_tray_icon(Vec::<&[String]>::new()), None);
+        assert_eq!(choose_tray_icon([two.as_slice()]), None);
+        assert_eq!(choose_tray_icon([none.as_slice()]), None);
+        assert_eq!(choose_tray_icon([one.as_slice(), one.as_slice()]), None);
+    }
+
+    /// Scripted desktop: records every call, shows a window `appears_after`
+    /// waits after a successful tray invoke (or from the start).
+    #[derive(Default)]
+    struct Desk {
+        visible_at_start: bool,
+        icon: Option<&'static str>,
+        invoke_ok: bool,
+        appears_after: Option<u32>,
+        activate_ok: bool,
+        invoked: bool,
+        waits: u32,
+        log: Vec<String>,
+    }
+
+    impl SourceActivator for Desk {
+        type Window = u8;
+        fn visible_window(&mut self) -> Option<u8> {
+            self.log.push("find".into());
+            let restored =
+                self.invoked && self.appears_after.is_some_and(|after| self.waits >= after);
+            (self.visible_at_start || restored).then_some(1)
+        }
+        fn activate(&mut self, _: u8) -> bool {
+            self.log.push("activate".into());
+            self.activate_ok
+        }
+        fn tray_icon(&mut self) -> Option<String> {
+            self.log.push("tray".into());
+            self.icon.map(String::from)
+        }
+        fn invoke_tray_icon(&mut self, key: &str) -> bool {
+            self.log.push(format!("invoke {key}"));
+            self.invoked = self.invoke_ok;
+            self.invoke_ok
+        }
+        fn wait(&mut self) {
+            self.waits += 1;
+        }
+    }
+
+    #[test]
+    fn a_visible_window_is_activated_and_the_tray_is_never_touched() {
+        let mut desk = Desk {
+            visible_at_start: true,
+            icon: Some("k"),
+            activate_ok: true,
+            ..Default::default()
+        };
+        assert!(activate_source(&mut desk, 5));
+        assert_eq!(desk.log, ["find", "activate"]);
+        // A refused activation stays a failure; it does not fall back to the tray.
+        let mut desk = Desk {
+            visible_at_start: true,
+            icon: Some("k"),
+            ..Default::default()
+        };
+        assert!(!activate_source(&mut desk, 5));
+        assert_eq!(desk.log, ["find", "activate"]);
+    }
+
+    #[test]
+    fn without_a_window_or_tray_icon_nothing_is_invoked() {
+        let mut desk = Desk::default();
+        assert!(!activate_source(&mut desk, 5));
+        assert_eq!(desk.log, ["find", "tray"]);
+        assert_eq!(desk.waits, 0);
+    }
+
+    #[test]
+    fn a_failed_tray_invoke_is_a_failure_without_waiting() {
+        let mut desk = Desk {
+            icon: Some("k"),
+            appears_after: Some(0),
+            activate_ok: true,
+            ..Default::default()
+        };
+        assert!(!activate_source(&mut desk, 5));
+        assert_eq!(desk.log, ["find", "tray", "invoke k"]);
+        assert_eq!(desk.waits, 0);
+    }
+
+    #[test]
+    fn tray_restoration_succeeds_only_once_the_window_appears_and_activates() {
+        let mut desk = Desk {
+            icon: Some("k"),
+            invoke_ok: true,
+            appears_after: Some(3),
+            activate_ok: true,
+            ..Default::default()
+        };
+        assert!(activate_source(&mut desk, 5));
+        assert_eq!(desk.waits, 3);
         assert_eq!(
-            pick(selected.as_deref(), &c).as_deref(),
-            Some("Spotify.exe#1")
+            desk.log,
+            ["find", "tray", "invoke k", "find", "find", "find", "activate"]
         );
     }
 
     #[test]
-    fn no_sessions_is_an_empty_state() {
-        assert_eq!(pick(None, &[]), None);
-        assert_eq!(pick(Some("Spotify.exe"), &[]), None);
+    fn a_tray_icon_that_restores_nothing_fails_after_the_bounded_wait() {
+        let mut desk = Desk {
+            icon: Some("k"),
+            invoke_ok: true,
+            activate_ok: true,
+            ..Default::default()
+        };
+        assert!(!activate_source(&mut desk, 5));
+        assert_eq!(desk.waits, 5);
+        assert!(!desk.log.contains(&"activate".to_string()));
+        // It also fails when the window appears only after the wait is over.
+        let mut desk = Desk {
+            icon: Some("k"),
+            invoke_ok: true,
+            appears_after: Some(6),
+            activate_ok: true,
+            ..Default::default()
+        };
+        assert!(!activate_source(&mut desk, 5));
+    }
+
+    #[test]
+    fn a_restored_window_that_refuses_activation_is_a_failure() {
+        let mut desk = Desk {
+            icon: Some("k"),
+            invoke_ok: true,
+            appears_after: Some(1),
+            ..Default::default()
+        };
+        assert!(!activate_source(&mut desk, 5));
+        assert_eq!(desk.log.last().map(String::as_str), Some("activate"));
     }
 
     #[test]

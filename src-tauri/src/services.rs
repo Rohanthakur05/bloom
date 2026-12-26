@@ -987,7 +987,9 @@ pub fn setup_system_worker(app_handle: AppHandle) -> Sender<SystemCommand> {
                 i64,
                 i64,
             )> = None;
-            // The session Bloom displays and controls, kept until it stops playing.
+            // The session Bloom displays and controls: a session that starts
+            // playing takes over, otherwise the choice stays put.
+            let mut selector = crate::media_session::SessionSelector::default();
             let mut selected_key: Option<String> = None;
             let mut last_emitted_source: Option<String> = None;
             let mut last_volume: f32 = -1.0;
@@ -1174,10 +1176,7 @@ pub fn setup_system_worker(app_handle: AppHandle) -> Sender<SystemCommand> {
                                 entries.push((candidate, aumid, session, props, title));
                             }
                             let candidates: Vec<_> = entries.iter().map(|e| e.0.clone()).collect();
-                            selected_key = crate::media_session::select_session(
-                                selected_key.as_deref(),
-                                &candidates,
-                            );
+                            selected_key = selector.update(&candidates);
                             let chosen = selected_key
                                 .as_deref()
                                 .and_then(|k| entries.iter().find(|e| e.0.key == k));
