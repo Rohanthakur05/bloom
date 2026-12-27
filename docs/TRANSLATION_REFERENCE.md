@@ -353,6 +353,36 @@ This page is generated from the [current English catalog](../src/i18n/locales/en
 | --- | --- |
 | `dock.preview.imageAlt` | Preview {{index}} |
 
+## Dock → Folders
+
+| Reference key | English text |
+| --- | --- |
+| `dock.folders.newFolderName` | New Folder |
+| `dock.folders.fallbackName` | Folder |
+| `dock.folders.panelLabel` | {{name}} folder |
+| `dock.folders.addApps` | Add apps |
+| `dock.folders.addAppsTo` | Add to {{name}} |
+| `dock.folders.close` | Close folder |
+| `dock.folders.full` | This folder is full (25 apps max) |
+| `dock.folders.rename` | Rename folder |
+| `dock.folders.renameLabel` | Folder name |
+| `dock.folders.emptyTitle` | This folder is empty |
+| `dock.folders.emptyHint` | Add apps or drag them here |
+| `dock.folders.mergeHint` | Release to create folder |
+
+## Dock → Folders → Menu
+
+| Reference key | English text |
+| --- | --- |
+| `dock.folders.menu.open` | Open |
+| `dock.folders.menu.newFolder` | New Folder |
+| `dock.folders.menu.moveToFolder` | Move to Folder |
+| `dock.folders.menu.newFolderWithApp` | New Folder... |
+| `dock.folders.menu.removeFromFolder` | Remove from Folder |
+| `dock.folders.menu.addApps` | Add Apps... |
+| `dock.folders.menu.ungroup` | Ungroup Folder |
+| `dock.folders.menu.removeEmpty` | Remove Folder |
+
 ## Dock → Toast
 
 | Reference key | English text |
