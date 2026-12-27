@@ -17,9 +17,19 @@ import {
 	Activity,
 	X,
 	ChevronRight,
-	LayoutGrid
+	LayoutGrid,
+	Monitor
 } from "lucide-react";
 import { SettingRow } from "./SettingRow";
+import { MonitorPicker } from "./MonitorPicker";
+import { PerMonitorBehavior } from "./PerMonitorBehavior";
+import { SettingsSelect } from "./SettingsSelect";
+import {
+	hasNonFixedBehavior,
+	type BehaviorMode,
+	type MonitorModeOverrides,
+	type MonitorSelectionMode
+} from "../monitors";
 import { CommandCenterLayoutEditor } from "../components/CommandCenterLayoutEditor";
 import { STATUS_WIDGET_DEFS, StatusWidgetsEditor } from "../components/StatusWidgetsEditor";
 import type { CommandCenterConfig as CommandCenterLayout } from "../commandCenter";
@@ -39,6 +49,15 @@ interface NotchTabProps {
 	setNotchModeValue: (mode: string) => void;
 	notchEdgeDelay: number;
 	handleNotchEdgeDelayChange: (val: number) => void;
+	notchMonitors: MonitorSelectionMode;
+	setNotchMonitorsValue: (mode: MonitorSelectionMode) => void;
+	notchMonitorIds: string[];
+	toggleNotchMonitorId: (id: string) => void;
+	notchMonitorModes: MonitorModeOverrides;
+	setNotchMonitorMode: (id: string, mode: BehaviorMode | null) => void;
+	resetNotchMonitorModes: () => void;
+	notchMediaAllDisplays: boolean;
+	toggleNotchMediaAllDisplays: () => void;
 	calendarMondayFirst: boolean;
 	toggleCalendarMondayFirst: () => void;
 	calendarEnabled: boolean;
@@ -95,6 +114,15 @@ export function NotchTab({
 	setNotchModeValue,
 	notchEdgeDelay,
 	handleNotchEdgeDelayChange,
+	notchMonitors,
+	setNotchMonitorsValue,
+	notchMonitorIds,
+	toggleNotchMonitorId,
+	notchMonitorModes,
+	setNotchMonitorMode,
+	resetNotchMonitorModes,
+	notchMediaAllDisplays,
+	toggleNotchMediaAllDisplays,
 	calendarMondayFirst,
 	toggleCalendarMondayFirst,
 	calendarEnabled,
@@ -200,18 +228,19 @@ export function NotchTab({
 					label={t("settings.notch.behavior")}
 					desc={t("settings.notch.behaviorDesc")}
 				>
-					<select
-						className="settings-select"
+					<SettingsSelect
 						value={notchMode}
-						onChange={(e) => setNotchModeValue(e.target.value)}
-					>
-						<option value="fixed">{t("common.behavior.fixed")}</option>
-						<option value="smart">{t("common.behavior.smart")}</option>
-						<option value="peek">{t("common.behavior.peek")}</option>
-					</select>
+						ariaLabel={t("settings.notch.behavior")}
+						options={[
+							{ value: "fixed", label: t("common.behavior.fixed") },
+							{ value: "smart", label: t("common.behavior.smart") },
+							{ value: "peek", label: t("common.behavior.peek") }
+						]}
+						onChange={setNotchModeValue}
+					/>
 				</SettingRow>
 
-				{notchMode !== "fixed" && (
+				{hasNonFixedBehavior(notchMode, notchMonitorModes) && (
 					<SettingRow
 						previewId="peek-delay"
 						icon={Timer}
@@ -235,6 +264,22 @@ export function NotchTab({
 						/>
 					</SettingRow>
 				)}
+
+				<MonitorPicker
+					mode={notchMonitors}
+					selectedIds={notchMonitorIds}
+					description={t("settings.displays.notchDescription")}
+					onModeChange={setNotchMonitorsValue}
+					onToggleId={toggleNotchMonitorId}
+				/>
+
+				<PerMonitorBehavior
+					kind="notch"
+					defaultMode={notchMode}
+					overrides={notchMonitorModes}
+					onChange={setNotchMonitorMode}
+					onReset={resetNotchMonitorModes}
+				/>
 			</div>
 
 			<div className="setting-group-label">{t("ui.notchTab.panels")}</div>
@@ -383,17 +428,16 @@ export function NotchTab({
 						label={t("ui.notchTab.defaultPanel")}
 						desc={t("ui.notchTab.openThisPanelWhenYouClickTheNotch")}
 					>
-						<select
-							className="settings-select"
+						<SettingsSelect
 							value={panelOn[notchDefaultPanel] ? notchDefaultPanel : firstPanelOn}
-							onChange={(e) => changeNotchDefaultPanel(e.target.value as NotchPanelChoice)}
-						>
-							{PANEL_CHOICES.map(({ panel, labelKey }) => (
-								<option key={panel} value={panel} disabled={!panelOn[panel]}>
-									{t(labelKey)}
-								</option>
-							))}
-						</select>
+							ariaLabel={t("ui.notchTab.defaultPanel")}
+							options={PANEL_CHOICES.map(({ panel, labelKey }) => ({
+								value: panel,
+								label: t(labelKey),
+								disabled: !panelOn[panel]
+							}))}
+							onChange={(value) => changeNotchDefaultPanel(value as NotchPanelChoice)}
+						/>
 					</SettingRow>
 				)}
 			</div>
@@ -411,6 +455,25 @@ export function NotchTab({
 						<span className="slider"></span>
 					</label>
 				</SettingRow>
+
+				{musicModeEnabled && (
+					<SettingRow
+						previewId="media-all-displays"
+						icon={Monitor}
+						label={t("settings.notch.mediaAllDisplays")}
+						desc={t("settings.notch.mediaAllDisplaysDesc")}
+					>
+						<label className="toggle-switch">
+							<input
+								type="checkbox"
+								aria-label={t("settings.notch.mediaAllDisplays")}
+								checked={notchMediaAllDisplays}
+								onChange={toggleNotchMediaAllDisplays}
+							/>
+							<span className="slider"></span>
+						</label>
+					</SettingRow>
+				)}
 
 				{musicModeEnabled && (
 					<details className="settings-disclosure">

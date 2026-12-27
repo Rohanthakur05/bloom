@@ -12,6 +12,7 @@ mod dock_extras;
 mod i18n;
 mod jack;
 mod media_session;
+mod monitors;
 mod night_light;
 mod onboarding;
 mod quick_toggles;
@@ -44,6 +45,8 @@ use crate::utils::*;
 
 unsafe extern "system" fn ctrl_handler(ctrl_type: u32) -> BOOL {
     if ctrl_type == CTRL_C_EVENT || ctrl_type == CTRL_BREAK_EVENT || ctrl_type == CTRL_CLOSE_EVENT {
+        SHUTTING_DOWN.store(true, Ordering::Relaxed);
+        crate::utils::release_recorded_appbars_native();
         set_taskbar_visibility(true, true);
         NATIVE_TASKBAR_HIDDEN.store(false, Ordering::Relaxed);
         set_native_osd_suppressed(false);
@@ -53,13 +56,24 @@ unsafe extern "system" fn ctrl_handler(ctrl_type: u32) -> BOOL {
 
 fn main() {
     let mut args = std::env::args_os();
-    if args.nth(1).as_deref() == Some(std::ffi::OsStr::new("--taskbar-watchdog")) {
-        if let (Some(pid), Some(marker)) = (args.next(), args.next()) {
-            if let Ok(pid) = pid.to_string_lossy().parse::<u32>() {
-                utils::run_taskbar_watchdog(pid, marker.into());
+    match args.nth(1).as_deref() {
+        Some(mode) if mode == std::ffi::OsStr::new("--taskbar-watchdog") => {
+            if let (Some(pid), Some(marker)) = (args.next(), args.next()) {
+                if let Ok(pid) = pid.to_string_lossy().parse::<u32>() {
+                    utils::run_taskbar_watchdog(pid, marker.into());
+                }
             }
+            return;
         }
-        return;
+        Some(mode) if mode == std::ffi::OsStr::new("--watchdog-spawner") => {
+            if let (Some(pid), Some(marker)) = (args.next(), args.next()) {
+                if let Ok(pid) = pid.to_string_lossy().parse::<u32>() {
+                    utils::spawn_detached_watchdog(pid, marker.into());
+                }
+            }
+            return;
+        }
+        _ => {}
     }
     unsafe {
         let _ = SetConsoleCtrlHandler(Some(ctrl_handler), true);
@@ -133,6 +147,8 @@ fn main() {
             hide_native_osd,
             open_settings_window,
             close_settings_window,
+            monitors::get_monitors,
+            monitors::get_window_monitor,
             open_wifi_settings,
             open_sound_settings,
             open_notification_center,
@@ -273,6 +289,12 @@ fn main() {
                 crate::diagnostics::record("onboarding_state", &error);
             }
             init_taskbar_marker(app.handle());
+            // Always keep a detached watchdog alive for the whole session so a
+            // force-killed Bloom still releases AppBars and restores the taskbar.
+            let _ = start_taskbar_watchdog();
+            // Remove stale AppBar reservations from a previous process that
+            // exited without unregistering them (crash, dev rebuild, taskkill).
+            crate::utils::recover_stale_appbars();
             // Populate the settings cache before anything else: a webview can
             // invoke save_setting as soon as it loads, which happens before the
             // rest of this hook runs.
@@ -296,121 +318,39 @@ fn main() {
                 });
             }
 
-            let window = app.get_webview_window("main").unwrap();
-            // tao rebuilds the extended style from its own flags whenever one
-            // changes (show, hide, ...). With its ignore-cursor flag on, every
-            // rebuild keeps the notch window layered, which its window region
-            // needs to stay transparent; set_click_through then drives the
-            // click-through bit directly. The worst a rebuild does is make the
-            // window click-through until the next cursor update.
-            let _ = window.set_ignore_cursor_events(true);
-            watch_layered_surface(&window);
-            let dock_win = app.get_webview_window("dock").unwrap();
-            // Same for the dock window, which has a region too.
-            let _ = dock_win.set_ignore_cursor_events(true);
-            watch_layered_surface(&dock_win);
-            if let Ok(hwnd) = dock_win.hwnd() {
-                DOCK_HWND.store(hwnd.0 as isize, Ordering::Relaxed);
+            // Attach handlers to the base windows from tauri.conf.json, then
+            // bind them to their displays and build any additional windows the
+            // saved monitor selection needs on other displays.
+            if let Some(window) = app.get_webview_window("main") {
+                monitors::attach_existing_window(
+                    app.handle(),
+                    &window,
+                    monitors::WindowRole::Notch,
+                );
             }
-
-            // Sync window rects initially and on event
-            let win_clone = window.clone();
-            let update_main_rect = move || {
-                if let (Ok(p), Ok(s)) = (win_clone.outer_position(), win_clone.outer_size()) {
-                    if let Ok(mut lock) = MAIN_WINDOW_RECT.lock() {
-                        *lock = Some((p, s));
-                    }
-                }
-            };
-
-            let dock_clone = dock_win.clone();
-            let update_dock_window_rect = move || {
-                if let (Ok(p), Ok(s)) = (dock_clone.outer_position(), dock_clone.outer_size()) {
-                    if let Ok(mut lock) = DOCK_WINDOW_RECT.lock() {
-                        *lock = Some((p, s));
-                    }
-                }
-            };
-
-            update_main_rect();
-            update_dock_window_rect();
-
-            let u_main = update_main_rect.clone();
-            let handle_for_events = app.handle().clone();
-            window.on_window_event(move |e| match e {
-                tauri::WindowEvent::Moved(_) | tauri::WindowEvent::Resized(_) => {
-                    u_main();
-                    sync_overlays(&handle_for_events);
-                }
-                tauri::WindowEvent::ScaleFactorChanged { .. } => {
-                    // Re-evaluate against the configured notch mode instead of
-                    // registering unconditionally: on wake / display re-init a
-                    // scale change in smart/peek mode must not reserve the top
-                    // strip (issue #109).
-                    let h = handle_for_events.clone();
-                    tauri::async_runtime::spawn(async move {
-                        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-                        reconcile_main_appbar(&h);
-                        sync_overlays(&h);
-                    });
-                }
-                tauri::WindowEvent::CloseRequested { api, .. } => {
-                    api.prevent_close();
-                    restore_taskbar_and_exit(&handle_for_events);
-                }
-                _ => {}
-            });
-
-            let u_dock = update_dock_window_rect.clone();
-            let dock_for_events = dock_win.clone();
-            let handle_for_dock_events = app.handle().clone();
-            dock_win.on_window_event(move |e| match e {
-                tauri::WindowEvent::Moved(_) | tauri::WindowEvent::Resized(_) => {
-                    u_dock();
-                    sync_overlays(&handle_for_dock_events);
-                }
-                tauri::WindowEvent::ScaleFactorChanged { .. } => {
-                    let h = handle_for_dock_events.clone();
-                    if DOCK_APPBAR_REGISTERED.load(Ordering::Relaxed) {
-                        let w = dock_for_events.clone();
-                        tauri::async_runtime::spawn(async move {
-                            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-                            register_dock_appbar(w);
-                            sync_overlays(&h);
-                        });
-                    } else {
-                        sync_overlays(&h);
-                    }
-                }
-                tauri::WindowEvent::CloseRequested { api, .. } => {
-                    api.prevent_close();
-                    restore_taskbar_and_exit(&handle_for_dock_events);
-                }
-                _ => {}
-            });
-
-            // Size the overlay before it becomes layered below:
-            // watch_layered_surface's listener misses resizes made during setup.
-            sync_overlays(app.handle());
-
-            // Initialize the overlay window — on Windows, set_position doesn't
-            // take effect on a window that has never been shown. Show it once
-            // to register it with the compositor, then hide immediately.
+            if let Some(dock_win) = app.get_webview_window("dock") {
+                monitors::attach_existing_window(
+                    app.handle(),
+                    &dock_win,
+                    monitors::WindowRole::Dock,
+                );
+            }
             if let Some(ov_win) = app.get_webview_window("overlay") {
                 // Layered from the start, like the notch and dock (see
                 // set_click_through): the overlay has a window region too.
-                let _ = ov_win.set_ignore_cursor_events(true);
-                watch_layered_surface(&ov_win);
+                monitors::attach_existing_window(
+                    app.handle(),
+                    &ov_win,
+                    monitors::WindowRole::Overlay,
+                );
+                // On Windows, set_position doesn't take effect on a window
+                // that has never been shown. Show it once to register it with
+                // the compositor, then hide immediately.
                 let _ = ov_win.show();
                 let _ = ov_win.hide();
-                let overlay_handle = app.handle().clone();
-                ov_win.on_window_event(move |e| {
-                    if let tauri::WindowEvent::CloseRequested { api, .. } = e {
-                        api.prevent_close();
-                        restore_taskbar_and_exit(&overlay_handle);
-                    }
-                });
             }
+            monitors::initialize_monitor_windows(app.handle());
+            sync_overlays(app.handle());
 
             watch_webview_processes(app.handle());
             setup_mouse_hook(app.handle().clone());
@@ -523,9 +463,10 @@ fn main() {
         })
         .build(tauri::generate_context!())
         .expect("error while building tauri application");
-    app.run(|_, event| {
+    app.run(|app_handle, event| {
         if let tauri::RunEvent::Exit = event {
-            diagnostics::record("exit", "restoring native taskbar");
+            diagnostics::record("exit", "releasing AppBars and restoring native taskbar");
+            crate::commands::release_appbars(app_handle);
             set_taskbar_visibility(true, true);
             NATIVE_TASKBAR_HIDDEN.store(false, Ordering::Relaxed);
             set_native_osd_suppressed(false);

@@ -133,7 +133,12 @@ function SettingsApp() {
 	};
 
 	return (
-		<div className="settings-container" style={{ zoom: settings.scale }} inert={isClosing}>
+		<div
+			className="settings-container"
+			data-settings-scale={settings.scale}
+			style={{ zoom: settings.scale }}
+			inert={isClosing}
+		>
 			<div className="title-bar" data-tauri-drag-region>
 				<span className="title-text" data-tauri-drag-region>
 					{t("settings.title")}
@@ -277,6 +282,15 @@ function SettingsApp() {
 							setNotchModeValue={settings.setNotchModeValue}
 							notchEdgeDelay={settings.notchEdgeDelay}
 							handleNotchEdgeDelayChange={settings.handleNotchEdgeDelayChange}
+							notchMonitors={settings.notchMonitors}
+							setNotchMonitorsValue={settings.setNotchMonitorsValue}
+							notchMonitorIds={settings.notchMonitorIds}
+							toggleNotchMonitorId={settings.toggleNotchMonitorId}
+							notchMonitorModes={settings.notchMonitorModes}
+							setNotchMonitorMode={settings.setNotchMonitorMode}
+							resetNotchMonitorModes={settings.resetNotchMonitorModes}
+							notchMediaAllDisplays={settings.notchMediaAllDisplays}
+							toggleNotchMediaAllDisplays={settings.toggleNotchMediaAllDisplays}
 							calendarMondayFirst={settings.calendarMondayFirst}
 							toggleCalendarMondayFirst={settings.toggleCalendarMondayFirst}
 							calendarEnabled={settings.calendarEnabled}
@@ -334,6 +348,15 @@ function SettingsApp() {
 							dockPreviewEnabled={settings.dockPreviewEnabled}
 							toggleDockPreview={settings.toggleDockPreview}
 							dockShowBackgroundApps={settings.dockShowBackgroundApps}
+							dockMonitors={settings.dockMonitors}
+							setDockMonitorsValue={settings.setDockMonitorsValue}
+							dockMonitorIds={settings.dockMonitorIds}
+							toggleDockMonitorId={settings.toggleDockMonitorId}
+							dockMonitorModes={settings.dockMonitorModes}
+							setDockMonitorMode={settings.setDockMonitorMode}
+							resetDockMonitorModes={settings.resetDockMonitorModes}
+							dockPerMonitorApps={settings.dockPerMonitorApps}
+							toggleDockPerMonitorApps={settings.toggleDockPerMonitorApps}
 							dockShowHiddenIcons={settings.dockShowHiddenIcons}
 							toggleDockShowHiddenIcons={settings.toggleDockShowHiddenIcons}
 							toggleDockShowBackgroundApps={settings.toggleDockShowBackgroundApps}

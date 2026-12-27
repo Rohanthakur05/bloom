@@ -12,13 +12,21 @@ import {
 import { motion, AnimatePresence } from "framer-motion";
 import { invoke } from "@tauri-apps/api/core";
 import { ChevronDown, ChevronUp, FolderPlus } from "lucide-react";
-import { listen } from "@tauri-apps/api/event";
+import { listen } from "./tauriEvent";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import "./Dock.css";
 import { EdgeSurface } from "./components/EdgeSurface";
 import { initTheme } from "./theme";
 import { useSettingsSync } from "./hooks/useSettingsSync";
+import { useWindowMonitorContext } from "./hooks/useWindowMonitorContext";
 import { useOnboardingReveal } from "./hooks/useOnboardingReveal";
+import {
+	DOCK_MONITOR_MODES_KEY,
+	DOCK_PER_MONITOR_APPS_KEY,
+	parseMonitorModes,
+	resolveBehaviorMode,
+	type MonitorModeOverrides
+} from "./monitors";
 import { reloadIfMirrorWasStale } from "./hooks/settingsMirror";
 import { dockOverlapSpan, menuInputRect, popupInputRect } from "./dockGeometry";
 
@@ -249,6 +257,11 @@ function WindowDots({ count, background }: { count: number; background?: boolean
 
 const Dock = memo(function Dock() {
 	useTranslation();
+	const monitorContext = useWindowMonitorContext();
+	const monitorId = monitorContext?.monitor.id ?? null;
+	// Until the backend reports otherwise, the base dock is on the primary
+	// display; extra docks report their display through `monitor-changed`.
+	const isPrimaryDock = monitorContext ? monitorContext.is_primary : true;
 
 	useEffect(() => {
 		return initTheme();
@@ -327,11 +340,18 @@ const Dock = memo(function Dock() {
 		if (raw === "auto-hide") return "smart";
 		return raw;
 	});
+	const [dockMonitorModes, setDockMonitorModes] = useState<MonitorModeOverrides>(() =>
+		parseMonitorModes(localStorage.getItem(DOCK_MONITOR_MODES_KEY))
+	);
+	const effectiveDockMode = resolveBehaviorMode(dockMode, dockMonitorModes, monitorId, "smart");
 	const [dockPreviewEnabled, setDockPreviewEnabled] = useState(
 		() => localStorage.getItem("bloom-dock-preview-enabled") !== "false"
 	);
 	const [dockShowBackgroundApps, setDockShowBackgroundApps] = useState(
 		() => localStorage.getItem("bloom-dock-show-background-apps") !== "false"
+	);
+	const [dockPerMonitorApps, setDockPerMonitorApps] = useState(
+		() => localStorage.getItem(DOCK_PER_MONITOR_APPS_KEY) !== "false"
 	);
 	const [dockShowHiddenIcons, setDockShowHiddenIcons] = useState(
 		() => localStorage.getItem("bloom-dock-show-hidden-icons") === "true"
@@ -534,14 +554,19 @@ const Dock = memo(function Dock() {
 	const isHidden =
 		!onboardingReveal &&
 		!startupAnimating &&
-		((dockMode === "smart" && isOverlapped && interactionState === "none") ||
-			(dockMode === "peek" && interactionState === "none"));
+		((effectiveDockMode === "smart" && isOverlapped && interactionState === "none") ||
+			(effectiveDockMode === "peek" && interactionState === "none"));
 
 	// Adaptive mode (fixed dock only): stretch into a full-width taskbar while a
 	// standard maximized window is in the foreground, so the reserved strip no
 	// longer looks like a cut-out around the centered pill.
 	const isAdaptive =
-		dockAdaptive && dockMode === "fixed" && isMaximized && isExpanded && !isHidden && isVisible;
+		dockAdaptive &&
+		effectiveDockMode === "fixed" &&
+		isMaximized &&
+		isExpanded &&
+		!isHidden &&
+		isVisible;
 	// Nearly full width — 24px margin per side at the visual (scaled) size.
 	// Pre-transform: visual = width * scale, so width = (viewport - 48*scale) / scale.
 	const adaptiveWidth = (viewportWidth - 48 * scale) / scale;
@@ -640,7 +665,18 @@ const Dock = memo(function Dock() {
 			window.removeEventListener("resize", updateRect);
 			observer.disconnect();
 		};
-	}, [pinnedApps, activeApps, isHidden, isExpanded, previewData, scale]);
+	}, [
+		pinnedApps,
+		activeApps,
+		isHidden,
+		isExpanded,
+		previewData,
+		scale,
+		userScale,
+		monitorId,
+		viewportWidth,
+		viewportHeight
+	]);
 
 	useEffect(() => {
 		let disposed = false;
@@ -688,10 +724,12 @@ const Dock = memo(function Dock() {
 				const mapped = dMode === "auto-hide" ? "smart" : dMode;
 				setDockMode(mapped);
 			}
+			setDockMonitorModes(parseMonitorModes(getVal(DOCK_MONITOR_MODES_KEY, "{}")));
 
 			const preview = getVal("bloom-dock-preview-enabled", "true");
 			setDockPreviewEnabled(preview === "true");
 			setDockShowBackgroundApps(getVal("bloom-dock-show-background-apps") !== "false");
+			setDockPerMonitorApps(getVal(DOCK_PER_MONITOR_APPS_KEY, "true") !== "false");
 			setDockShowHiddenIcons(getVal("bloom-dock-show-hidden-icons") === "true");
 			setHiddenBackgroundPaths(
 				parseHiddenBackgroundPaths(getVal("bloom-dock-hidden-background-paths"))
@@ -746,6 +784,24 @@ const Dock = memo(function Dock() {
 			refreshPins();
 		});
 
+		// Pins are shared by every display's dock; when another window adds,
+		// removes or reorders pins, reload the saved order and apply it to the
+		// current folder layout without writing back.
+		const unlistenPinnedChanged = listen("pinned-apps-changed", () => {
+			if (disposed || reorderingPins.current) return;
+			invoke<AppInfo[]>("load_pinned_apps", { raw: true })
+				.then((stored) => {
+					if (disposed || reorderingPins.current) return;
+					const next = stored.map((app) => ({ ...app, is_pinned: true }));
+					const current = pinsRef.current ?? [];
+					const sameKeys =
+						next.length === current.length &&
+						next.every((app, index) => itemKey(app) === itemKey(current[index]));
+					if (!sameKeys) updatePins(next, false, layoutRef.current);
+				})
+				.catch((error) => console.error("Failed to reload dock pins:", error));
+		});
+
 		const unlistenOverlap = listen<boolean>("dock-overlap", (event) => {
 			setIsOverlapped(event.payload);
 		});
@@ -766,6 +822,7 @@ const Dock = memo(function Dock() {
 			disposed = true;
 			unlistenOverlap.then((f) => f());
 			unlistenInstalledApps.then((f) => f());
+			unlistenPinnedChanged.then((f) => f());
 			unlistenEdgeHover.then((f) => f());
 			unlistenVisibility.then((f) => f());
 			unlistenMaximized.then((f) => f());
@@ -774,8 +831,13 @@ const Dock = memo(function Dock() {
 
 	useSettingsSync({
 		"bloom-dock-mode": setDockMode,
+		[DOCK_MONITOR_MODES_KEY]: {
+			set: (value) => setDockMonitorModes(parseMonitorModes(value)),
+			defaultValue: "{}"
+		},
 		"bloom-dock-preview-enabled": setDockPreviewEnabled,
 		"bloom-dock-show-background-apps": { set: setDockShowBackgroundApps, defaultValue: true },
+		[DOCK_PER_MONITOR_APPS_KEY]: { set: setDockPerMonitorApps, defaultValue: true },
 		"bloom-dock-show-hidden-icons": { set: setDockShowHiddenIcons, defaultValue: false },
 		"bloom-dock-hidden-background-paths": {
 			set: (value) => setHiddenBackgroundPaths(parseHiddenBackgroundPaths(value)),
@@ -873,7 +935,13 @@ const Dock = memo(function Dock() {
 				)
 			);
 			observedTrayPathsRef.current = selected.observed;
-			const running = mergeTrayApps(windows, selected.visible);
+			const merged = mergeTrayApps(windows, selected.visible);
+			// Background/tray-only apps belong to the primary dock in
+			// per-display list mode; pinned apps stay on every dock.
+			const running =
+				dockPerMonitorApps && !isPrimaryDock
+					? merged.filter((app) => !app.is_background)
+					: merged;
 			setActiveApps((prev) => (sameRunningApps(prev, running) ? prev : running));
 
 			setActiveOrder((prev) => {
@@ -895,6 +963,9 @@ const Dock = memo(function Dock() {
 		const unlistenWindowChange = listen("windows-changed", () => {
 			poll();
 		});
+		const unlistenDockApps = listen("dock-apps-changed", () => {
+			poll();
+		});
 
 		// Safety net: even if a window event is missed, converge on the real state
 		const interval = setInterval(poll, 10000);
@@ -903,8 +974,9 @@ const Dock = memo(function Dock() {
 			stopped = true;
 			clearInterval(interval);
 			unlistenWindowChange.then((f) => f());
+			unlistenDockApps.then((f) => f());
 		};
-	}, [isDragging, pinnedApps]);
+	}, [isDragging, pinnedApps, monitorId, dockPerMonitorApps, isPrimaryDock]);
 
 	const fetchIcon = async (path: string, name?: string, hwnd?: number, large = false) => {
 		// This is an internal launch target, not an executable the shell can resolve.

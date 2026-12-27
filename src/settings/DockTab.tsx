@@ -24,6 +24,15 @@ import {
 	X
 } from "lucide-react";
 import { SettingRow } from "./SettingRow";
+import { MonitorPicker } from "./MonitorPicker";
+import { PerMonitorBehavior } from "./PerMonitorBehavior";
+import { SettingsSelect } from "./SettingsSelect";
+import {
+	hasNonFixedBehavior,
+	type BehaviorMode,
+	type MonitorModeOverrides,
+	type MonitorSelectionMode
+} from "../monitors";
 import {
 	KNOWN_FOLDER_OPTIONS,
 	driveLetter,
@@ -104,8 +113,12 @@ const startIconTileStyle = (active: boolean): CSSProperties => ({
 	width: "48px",
 	height: "48px",
 	borderRadius: "12px",
-	border: active ? "2px solid var(--bloom-accent, #007aff)" : "2px solid rgba(255,255,255,0.1)",
-	background: active ? "rgba(0,122,255,0.15)" : "rgba(255,255,255,0.05)",
+	border: active
+		? "2px solid var(--bloom-text, #ffffff)"
+		: "2px solid color-mix(in srgb, var(--bloom-text, #ffffff) 12%, transparent)",
+	background: active
+		? "color-mix(in srgb, var(--bloom-text, #ffffff) 12%, transparent)"
+		: "color-mix(in srgb, var(--bloom-text, #ffffff) 5%, transparent)",
 	display: "flex",
 	alignItems: "center",
 	justifyContent: "center",
@@ -125,6 +138,15 @@ interface DockTabProps {
 	dockPreviewEnabled: boolean;
 	toggleDockPreview: () => void;
 	dockShowBackgroundApps: boolean;
+	dockMonitors: MonitorSelectionMode;
+	setDockMonitorsValue: (mode: MonitorSelectionMode) => void;
+	dockMonitorIds: string[];
+	toggleDockMonitorId: (id: string) => void;
+	dockMonitorModes: MonitorModeOverrides;
+	setDockMonitorMode: (id: string, mode: BehaviorMode | null) => void;
+	resetDockMonitorModes: () => void;
+	dockPerMonitorApps: boolean;
+	toggleDockPerMonitorApps: () => void;
 	dockShowHiddenIcons: boolean;
 	toggleDockShowHiddenIcons: () => void;
 	toggleDockShowBackgroundApps: () => void;
@@ -165,6 +187,15 @@ export function DockTab({
 	dockPreviewEnabled,
 	toggleDockPreview,
 	dockShowBackgroundApps,
+	dockMonitors,
+	setDockMonitorsValue,
+	dockMonitorIds,
+	toggleDockMonitorId,
+	dockMonitorModes,
+	setDockMonitorMode,
+	resetDockMonitorModes,
+	dockPerMonitorApps,
+	toggleDockPerMonitorApps,
 	dockShowHiddenIcons,
 	toggleDockShowHiddenIcons,
 	toggleDockShowBackgroundApps,
@@ -281,18 +312,35 @@ export function DockTab({
 							label={t("settings.dock.behavior")}
 							desc={t("settings.dock.behaviorDesc")}
 						>
-							<select
-								className="settings-select"
+							<SettingsSelect
 								value={dockMode}
-								onChange={(e) => setDockModeValue(e.target.value)}
-							>
-								<option value="fixed">{t("common.behavior.fixed")}</option>
-								<option value="smart">{t("common.behavior.smart")}</option>
-								<option value="peek">{t("common.behavior.peek")}</option>
-							</select>
+								ariaLabel={t("settings.dock.behavior")}
+								options={[
+									{ value: "fixed", label: t("common.behavior.fixed") },
+									{ value: "smart", label: t("common.behavior.smart") },
+									{ value: "peek", label: t("common.behavior.peek") }
+								]}
+								onChange={setDockModeValue}
+							/>
 						</SettingRow>
 
-						{dockMode !== "fixed" && (
+						<MonitorPicker
+							mode={dockMonitors}
+							selectedIds={dockMonitorIds}
+							description={t("settings.displays.dockDescription")}
+							onModeChange={setDockMonitorsValue}
+							onToggleId={toggleDockMonitorId}
+						/>
+
+						<PerMonitorBehavior
+							kind="dock"
+							defaultMode={dockMode}
+							overrides={dockMonitorModes}
+							onChange={setDockMonitorMode}
+							onReset={resetDockMonitorModes}
+						/>
+
+						{hasNonFixedBehavior(dockMode, dockMonitorModes, "smart") && (
 							<SettingRow
 								previewId="peek-delay"
 								icon={Timer}
@@ -341,6 +389,23 @@ export function DockTab({
 									aria-label={t("ui.dockTab.showBackgroundApps")}
 									checked={dockShowBackgroundApps}
 									onChange={toggleDockShowBackgroundApps}
+								/>
+								<span className="slider"></span>
+							</label>
+						</SettingRow>
+
+						<SettingRow
+							previewId="per-monitor-apps"
+							icon={Monitor}
+							label={t("settings.dock.perMonitorApps")}
+							desc={t("settings.dock.perMonitorAppsDesc")}
+						>
+							<label className="toggle-switch">
+								<input
+									type="checkbox"
+									aria-label={t("settings.dock.perMonitorApps")}
+									checked={dockPerMonitorApps}
+									onChange={toggleDockPerMonitorApps}
 								/>
 								<span className="slider"></span>
 							</label>
@@ -440,15 +505,16 @@ export function DockTab({
 							label={t("ui.dockTab.dockExtras")}
 							desc={t("ui.dockTab.showDrivesFoldersAndTheRecycleBinBesideTheApps")}
 						>
-							<select
-								className="settings-select"
+							<SettingsSelect
 								value={dockExtrasPosition}
-								onChange={(e) => handleDockExtrasPositionChange(e.target.value)}
-							>
-								<option value="off">{t("notch.commandCenter.off")}</option>
-								<option value="left">{t("common.left")}</option>
-								<option value="right">{t("common.right")}</option>
-							</select>
+								ariaLabel={t("ui.dockTab.dockExtras")}
+								options={[
+									{ value: "off", label: t("notch.commandCenter.off") },
+									{ value: "left", label: t("common.left") },
+									{ value: "right", label: t("common.right") }
+								]}
+								onChange={handleDockExtrasPositionChange}
+							/>
 						</SettingRow>
 
 						{dockExtrasPosition !== "off" && (
