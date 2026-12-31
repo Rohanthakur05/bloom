@@ -26,6 +26,7 @@ import { EdgeSurface } from "./components/EdgeSurface";
 import { initTheme } from "./theme";
 import { Onboarding } from "./components/Onboarding";
 import { createRegionSender, measureElements, onPixelRatioChange } from "./windowRegion";
+import { stepBrightness, stepVolume, wheelSteps } from "./hudWheel";
 import {
 	asHudSide,
 	BRIGHTNESS_POSITION_KEY,
@@ -93,6 +94,18 @@ function useMouseSliderDrag(onMove: (clientY: number) => void, onEnd?: () => voi
 		document.addEventListener("mousemove", handleMove);
 		document.addEventListener("mouseup", cleanup);
 		window.addEventListener("blur", cleanup);
+	};
+}
+
+// Wheel over a HUD card adjusts its value: vertical movement is collected
+// into whole steps (see `wheelSteps`), positive for wheel up.
+function useWheelSteps(onSteps: (steps: number) => void) {
+	const pendingRef = useRef(0);
+	return (event: React.WheelEvent) => {
+		event.stopPropagation();
+		const { steps, pending } = wheelSteps(pendingRef.current, event.deltaY, event.deltaMode);
+		pendingRef.current = pending;
+		if (steps !== 0) onSteps(steps);
 	};
 }
 
@@ -223,6 +236,7 @@ function VolumeNotch({
 	volume,
 	isMuted,
 	onVolumeChange,
+	onVolumeWheel,
 	mixerExpanded,
 	onMixerExpandedChange,
 	side,
@@ -231,6 +245,8 @@ function VolumeNotch({
 	volume: number;
 	isMuted: boolean;
 	onVolumeChange: (vol: number) => void;
+	/** Wheel over the card (not the mixer): whole steps, positive for up. */
+	onVolumeWheel: (steps: number) => void;
 	mixerExpanded: boolean;
 	onMixerExpandedChange: (expanded: boolean) => void;
 	/** The screen edge the card hangs from; the mixer opens away from it. */
@@ -245,6 +261,7 @@ function VolumeNotch({
 	const barRef = useRef<HTMLDivElement>(null);
 	const shellRef = useRef<HTMLDivElement>(null);
 	const draggingRef = useRef<number | null>(null);
+	const handleWheel = useWheelSteps(onVolumeWheel);
 
 	const [sessions, setSessions] = useState<AudioSession[]>(lastKnownSessions);
 	const [sessionsLoaded, setSessionsLoaded] = useState(false);
@@ -466,6 +483,9 @@ function VolumeNotch({
 			>
 				<motion.div
 					className="volume-notch-content-group"
+					// The card's own column only: the mixer list beside it keeps
+					// scrolling and never changes the master volume.
+					onWheel={handleWheel}
 					initial={{ opacity: 0, x: 10 * towardEdge }}
 					animate={{ opacity: 1, x: 0 }}
 					exit={{ opacity: 0, x: 5 * towardEdge, transition: { duration: 0.15 } }}
@@ -576,11 +596,14 @@ const SunIcon = ({ brightness }: { brightness: number }) => (
 function BrightnessNotch({
 	brightness,
 	onBrightnessChange,
+	onBrightnessWheel,
 	side,
 	offset
 }: {
 	brightness: number;
 	onBrightnessChange: (val: number) => void;
+	/** Wheel over the card: whole steps, positive for up. */
+	onBrightnessWheel: (steps: number) => void;
 	/** The screen edge the card hangs from. */
 	side: HudSide;
 	/** Its slot's offset from the vertical centre (`hudSlotOffsets`). */
@@ -589,6 +612,7 @@ function BrightnessNotch({
 	// Horizontal motion towards the edge the card hangs from.
 	const towardEdge = side === "left" ? -1 : 1;
 	const barRef = useRef<HTMLDivElement>(null);
+	const handleWheel = useWheelSteps(onBrightnessWheel);
 
 	const handleBarInteraction = (e: React.MouseEvent | React.TouchEvent) => {
 		if (!barRef.current) return;
@@ -632,6 +656,7 @@ function BrightnessNotch({
 				<EdgeSurface edge={side} />
 				<motion.div
 					className="brightness-notch-content-group"
+					onWheel={handleWheel}
 					initial={{ opacity: 0, x: 10 * towardEdge }}
 					animate={{ opacity: 1, x: 0 }}
 					exit={{ opacity: 0, x: 5 * towardEdge, transition: { duration: 0.15 } }}
@@ -1347,6 +1372,38 @@ function OverlayApp() {
 		[showHudNow, resetBrightnessHide, sendBrightness]
 	);
 
+	// ── Mouse wheel over the HUD cards ──
+	// Several wheel events can arrive before React re-renders, so each one
+	// builds on the value the previous one produced, not on stale state.
+	const latestLevelsRef = useRef({ volume, isMuted, brightness });
+	latestLevelsRef.current = { volume, isMuted, brightness };
+	const handleVolumeWheel = useCallback(
+		(steps: number) => {
+			const { volume: current, isMuted: muted } = latestLevelsRef.current;
+			const next = stepVolume(current, muted, steps);
+			// At a limit nothing is sent; the HUD just stays up while scrolling.
+			if (next === null) {
+				resetVolumeHide();
+				return;
+			}
+			latestLevelsRef.current = { ...latestLevelsRef.current, volume: next, isMuted: next === 0 };
+			handleVolumeChange(next);
+		},
+		[handleVolumeChange, resetVolumeHide]
+	);
+	const handleBrightnessWheel = useCallback(
+		(steps: number) => {
+			const next = stepBrightness(latestLevelsRef.current.brightness, steps);
+			if (next === null) {
+				resetBrightnessHide();
+				return;
+			}
+			latestLevelsRef.current = { ...latestLevelsRef.current, brightness: next };
+			handleBrightnessChange(next);
+		},
+		[handleBrightnessChange, resetBrightnessHide]
+	);
+
 	// The cards are `position: fixed`, so this only keeps the container as it
 	// was: aligned to the side of the HUD on screen, volume first.
 	const isLeft = huds.volume
@@ -1475,6 +1532,7 @@ function OverlayApp() {
 								volume={volume}
 								isMuted={isMuted}
 								onVolumeChange={handleVolumeChange}
+								onVolumeWheel={handleVolumeWheel}
 								mixerExpanded={mixerExpanded}
 								onMixerExpandedChange={handleMixerExpandedChange}
 								side={volumeSide}
@@ -1488,6 +1546,7 @@ function OverlayApp() {
 							<BrightnessNotch
 								brightness={brightness}
 								onBrightnessChange={handleBrightnessChange}
+								onBrightnessWheel={handleBrightnessWheel}
 								side={brightnessSide}
 								offset={slotOffsets.brightness}
 								key="brightness-island"
